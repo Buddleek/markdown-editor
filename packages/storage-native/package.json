@@ -1,0 +1,27 @@
+{
+  "name": "@md/storage-native",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Tauri 2 桌面存储适配：本地目录工作区（fs/dialog 插件）+ 应用数据目录元数据 KV。仅在 Tauri 环境动态加载",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@md/storage-contracts": "workspace:*",
+    "@tauri-apps/api": "^2.9.0",
+    "@tauri-apps/plugin-dialog": "^2.4.0",
+    "@tauri-apps/plugin-fs": "^2.4.2"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.2"
+  }
+}

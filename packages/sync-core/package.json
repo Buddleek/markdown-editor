@@ -1,0 +1,21 @@
+{
+  "name": "@md/sync-core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "基础同步协议核心：operationId 幂等、baseRevision 乐观并发、游标拉取、删除墓碑（v1.0 启用；当前为协议与参考实现）",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.2"
+  }
+}

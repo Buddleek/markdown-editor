@@ -1,0 +1,20 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "jsx": "react-jsx",
+    "types": ["vite/client"],
+    "baseUrl": ".",
+    "paths": {
+      "@md/storage-contracts": ["../../packages/storage-contracts/src"],
+      "@md/editor-core": ["../../packages/editor-core/src"],
+      "@md/workspace-core": ["../../packages/workspace-core/src"],
+      "@md/markdown-renderer": ["../../packages/markdown-renderer/src"],
+      "@md/search-core": ["../../packages/search-core/src"],
+      "@md/storage-browser": ["../../packages/storage-browser/src"],
+      "@md/storage-native": ["../../packages/storage-native/src"],
+      "@md/ui": ["../../packages/ui/src"]
+    }
+  },
+  "include": ["src"]
+}

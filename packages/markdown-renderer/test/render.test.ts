@@ -1,0 +1,63 @@
+import { describe, expect, it } from 'vitest';
+import { renderMarkdown } from '../src/index.js';
+
+describe('markdown-renderer 安全管线', () => {
+  it('渲染基础 GFM：标题、强调、表格、任务列表', async () => {
+    const html = await renderMarkdown(
+      '# 标题\n\n**粗体** 与 *斜体*\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n- [x] 完成\n- [ ] 待办\n',
+    );
+    expect(html).toContain('<h1>标题</h1>');
+    expect(html).toContain('<strong>粗体</strong>');
+    expect(html).toContain('<em>斜体</em>');
+    expect(html).toContain('<table>');
+    expect(html).toContain('<input'); // 任务列表 checkbox
+  });
+
+  it('移除 script 与事件属性', async () => {
+    const html = await renderMarkdown("hello <script>alert(1)</script> <img src=\"x\" onerror=\"alert(2)\"> world");
+    expect(html).not.toContain('<script');
+    expect(html).not.toContain('onerror');
+    expect(html).toContain('world');
+  });
+
+  it('移除 javascript:/data: 协议链接', async () => {
+    const html = await renderMarkdown('[a](javascript:alert(1)) [b](data:text/html,x)');
+    expect(html).not.toMatch(/href="(javascript|data):/i);
+  });
+
+  it('iframe/style/svg onload 不进入输出', async () => {
+    const html = await renderMarkdown('<iframe src="https://e.com"></iframe><style>p{}</style><svg onload="alert(7)"></svg>');
+    expect(html).not.toContain('<iframe');
+    expect(html).not.toContain('<style');
+    expect(html).not.toContain('onload');
+  });
+
+  it('未知语法按文本保留，不报错不丢失正文', async () => {
+    const html = await renderMarkdown(':::note\n自定义容器\n:::\n\n{{title}} 与 [[双向链接]] 与 ==高亮== 与 $E=mc^2$');
+    expect(html).toContain('自定义容器');
+    expect(html).toContain('{{title}}');
+    expect(html).toContain('[[双向链接]]');
+    expect(html).toContain('==高亮==');
+    expect(html).toContain('$E=mc^2$');
+  });
+
+  it('YAML frontmatter 未启用时不崩溃', async () => {
+    const html = await renderMarkdown('---\ntitle: t\n---\n\n# 正文');
+    expect(html).toContain('正文');
+  });
+
+  it('围栏代码块内内容被转义（不执行）', async () => {
+    const html = await renderMarkdown('```\n<script>alert(1)</script>\n```');
+    expect(html).not.toContain('<script>');
+    expect(html).toContain('&#x3C;script>');
+  });
+
+  it('空输入渲染为空输出', async () => {
+    expect(await renderMarkdown('')).toBe('');
+  });
+
+  it('恶意构造（嵌套伪标签）不产生可执行脚本', async () => {
+    const html = await renderMarkdown('<scr<script>ipt>alert(9)</script>');
+    expect(html).not.toContain('<script');
+  });
+});

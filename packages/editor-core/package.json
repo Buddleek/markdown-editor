@@ -1,0 +1,21 @@
+{
+  "name": "@md/editor-core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "编辑内核会话层：EditorSession 版本号、保存状态机与串行保存队列（与具体编辑器 UI 解耦）",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.2"
+  }
+}

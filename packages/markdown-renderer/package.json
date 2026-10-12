@@ -1,0 +1,31 @@
+{
+  "name": "@md/markdown-renderer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "统一渲染管线：remark/rehype + GFM + 消毒（预览、大纲、HTML 导出共享同一管线）",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "rehype-sanitize": "^6.0.0",
+    "rehype-stringify": "^10.0.1",
+    "remark-gfm": "^4.0.1",
+    "remark-parse": "^11.0.0",
+    "remark-rehype": "^11.1.2",
+    "unified": "^11.0.5"
+  },
+  "devDependencies": {
+    "@types/hast": "^3.0.4",
+    "hast-util-sanitize": "^5.0.2",
+    "typescript": "^5.9.2"
+  }
+}

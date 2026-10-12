@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="description" content="本地优先的 Markdown 写作工具：源码编辑、安全预览、浏览器工作区、离线可用" />
+    <meta name="theme-color" content="#1f2430" />
+    <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="./icon.svg" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <title>Markdown 编辑器</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <noscript>本应用需要启用 JavaScript 才能运行。</noscript>
+    <script>
+      // 启动错误可见化：模块求值失败时 React 不会渲染，页面只会一片空白。
+      // 把未捕获错误直接显示出来（对离线 PWA 的陈旧资源问题同样有用）。
+      (function () {
+        function show(message) {
+          var el = document.getElementById('boot-error');
+          if (!el) {
+            el = document.createElement('pre');
+            el.id = 'boot-error';
+            el.style.cssText =
+              'position:fixed;inset:auto 0 0 0;z-index:9999;margin:0;background:#fee;color:#900;padding:12px;white-space:pre-wrap;font:12px/1.5 monospace;max-height:45vh;overflow:auto;border-top:2px solid #c00';
+            (document.body || document.documentElement).appendChild(el);
+          }
+          el.textContent += message + '\n\n';
+        }
+        window.addEventListener('error', function (e) {
+          show('[error] ' + ((e.error && e.error.stack) || e.message));
+        });
+        window.addEventListener('unhandledrejection', function (e) {
+          show('[promise] ' + ((e.reason && (e.reason.stack || e.reason.message)) || String(e.reason)));
+        });
+      })();
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

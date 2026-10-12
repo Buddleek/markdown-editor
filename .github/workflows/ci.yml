@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: 安装依赖
+        run: pnpm install --frozen-lockfile
+
+      - name: 构建（含类型检查）
+        run: pnpm build
+
+      - name: 单元与场景测试
+        run: pnpm test
+
+  # e2e（Playwright）在本地或自托管环境执行：需要先 `pnpm exec playwright install`
+  # 详见 tests/e2e/README.md

@@ -1,0 +1,21 @@
+{
+  "name": "@md/storage-contracts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "能力接口层：平台存储与元数据的抽象契约（共享业务代码不得直接调用平台文件插件）",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.2"
+  }
+}

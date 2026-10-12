@@ -1,0 +1,26 @@
+{
+  "name": "@md/storage-browser",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "浏览器存储适配：IndexedDB 工作区 + 应用元数据 KV；含持久化申请与配额探测（计划书 5.4）",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@md/storage-contracts": "workspace:*",
+    "idb": "^8.0.3"
+  },
+  "devDependencies": {
+    "fflate": "^0.8.2",
+    "typescript": "^5.9.2"
+  }
+}

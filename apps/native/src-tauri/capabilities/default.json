@@ -1,0 +1,18 @@
+{
+  "identifier": "default",
+  "description": "主窗口基础能力：目录选择对话框 + 限定范围的文件读写与监听。范围策略为 $HOME/**（M0 验证用），M2 收紧为用户显式授权的工作区目录。",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "dialog:default",
+    { "identifier": "fs:allow-read-file", "allow": [{ "path": "$HOME/**" }] },
+    { "identifier": "fs:allow-write-file", "allow": [{ "path": "$HOME/**" }] },
+    { "identifier": "fs:allow-read-dir", "allow": [{ "path": "$HOME/**" }] },
+    { "identifier": "fs:allow-mkdir", "allow": [{ "path": "$HOME/**" }] },
+    { "identifier": "fs:allow-rename", "allow": [{ "path": "$HOME/**" }] },
+    { "identifier": "fs:allow-remove", "allow": [{ "path": "$HOME/**" }] },
+    { "identifier": "fs:allow-exists", "allow": [{ "path": "$HOME/**" }] },
+    { "identifier": "fs:allow-watch", "allow": [{ "path": "$HOME/**" }] },
+    { "identifier": "fs:allow-stat", "allow": [{ "path": "$HOME/**" }] }
+  ]
+}

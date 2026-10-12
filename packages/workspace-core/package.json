@@ -1,0 +1,24 @@
+{
+  "name": "@md/workspace-core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "工作区核心：路径规则、编码与换行策略、文件树、回收站、历史快照、附件与最近文档（基于 StorageProvider 能力接口实现）",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@md/storage-contracts": "workspace:*"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.2"
+  }
+}

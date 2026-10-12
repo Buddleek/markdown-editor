@@ -1,0 +1,14 @@
+{
+  "name": "@md/native",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Tauri 2 桌面容器（Windows/macOS/Linux）。前端复用 @md/web 的构建产物；移动端容器验证见 README",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "echo \"桌面打包属发布流程：在本目录执行 pnpm tauri build（需要 Rust 工具链）。CI 只构建前端。\""
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.9.0"
+  }
+}

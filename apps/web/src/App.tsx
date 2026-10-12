@@ -1,0 +1,144 @@
+import { useEffect, useState } from 'react';
+import { useToast } from '@md/ui';
+import { isMarkdownPath } from '@md/workspace-core';
+import { useWorkspace } from './state/workspace.js';
+import { Sidebar } from './components/Sidebar.js';
+import { TabBar } from './components/TabBar.js';
+import { Toolbar } from './components/Toolbar.js';
+import { EditorPane } from './components/EditorPane.js';
+import { PreviewPane } from './components/PreviewPane.js';
+import { OutlinePanel } from './components/OutlinePanel.js';
+import { StatusBar } from './components/StatusBar.js';
+import { DeleteConfirm, HistoryDialog, PathDialog, SettingsDialog, suggestNewPath } from './components/dialogs.js';
+import { registerServiceWorker, applyUpdateAndReload } from './lib/pwa.js';
+
+type DialogState =
+  | { kind: 'none' }
+  | { kind: 'create'; dir: string; suggested: string }
+  | { kind: 'rename'; path: string }
+  | { kind: 'settings' }
+  | { kind: 'history'; path: string }
+  | { kind: 'delete'; path: string };
+
+export function App() {
+  const w = useWorkspace();
+  const toast = useToast();
+  const [dialog, setDialog] = useState<DialogState>({ kind: 'none' });
+
+  // PWA 更新提示（草稿已自动保存，刷新安全）
+  useEffect(() => {
+    registerServiceWorker(() => {
+      toast.show('发现新版本，已为您准备好更新', {
+        kind: 'info',
+        durationMs: 30000,
+        actions: [{ label: '刷新更新', run: applyUpdateAndReload }],
+      });
+    });
+  }, [toast]);
+
+  // 全局快捷键：Alt+N 新建
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.altKey && (e.key === 'n' || e.key === 'N')) {
+        e.preventDefault();
+        setDialog({ kind: 'create', dir: '', suggested: suggestNewPath(w.files.map((f) => f.path), '') });
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [w.files]);
+
+  const openByPath = async (path: string) => {
+    await w.openDoc(path);
+  };
+
+  return (
+    <div className="app">
+      <Sidebar
+        onNewFile={(dir) =>
+          setDialog({ kind: 'create', dir, suggested: suggestNewPath(w.files.map((f) => f.path), dir) })
+        }
+        onRenameFile={(path) => setDialog({ kind: 'rename', path })}
+        onDeleteFile={(path) => setDialog({ kind: 'delete', path })}
+      />
+      <div className="main">
+        <Toolbar onSettings={() => setDialog({ kind: 'settings' })} onHistory={() => w.activePath && setDialog({ kind: 'history', path: w.activePath })} />
+        <TabBar />
+        {w.activeDoc && w.activePath ? (
+          <div className={`content mode-${w.viewMode}`}>
+            <div className="editor-pane">
+              <EditorPane key={`${w.activePath}:${w.editorEpoch}`} />
+            </div>
+            <PreviewPane key={`preview-${w.activePath}`} />
+            <OutlinePanel />
+          </div>
+        ) : (
+          <div className="content">
+            <div className="empty-state">
+              <h1>开始写作</h1>
+              <p>无需账号。文档保存在本地工作区，可随时导出迁移。</p>
+              <div className="actions">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => setDialog({ kind: 'create', dir: '', suggested: suggestNewPath(w.files.map((f) => f.path), '') })}
+                >
+                  新建文档
+                </button>
+                <button type="button" className="btn" onClick={() => setDialog({ kind: 'create', dir: '', suggested: suggestNewPath(w.files.map((f) => f.path), '') })}>
+                  从空白开始
+                </button>
+              </div>
+              <div className="empty-recent">
+                <p style={{ margin: '8px 0 0' }}>最近文档：</p>
+                {w.files.slice(0, 5).map((f) => (
+                  <button key={f.path} type="button" className="btn" onClick={() => void openByPath(f.path)}>
+                    {f.path}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+        <StatusBar />
+      </div>
+
+      {dialog.kind === 'create' && (
+        <PathDialog
+          mode="create"
+          initialPath={dialog.suggested}
+          onCancel={() => setDialog({ kind: 'none' })}
+          onSubmit={async (path) => {
+            await w.ws.createDocument(path, `# ${path.replace(/^.*\//, '').replace(/\.(md|markdown)$/i, '')}\n\n`);
+            await w.refreshFiles();
+            setDialog({ kind: 'none' });
+            await openByPath(path);
+          }}
+        />
+      )}
+      {dialog.kind === 'rename' && (
+        <PathDialog
+          mode="rename"
+          initialPath={dialog.path}
+          onCancel={() => setDialog({ kind: 'none' })}
+          onSubmit={async (path) => {
+            if (path !== dialog.path) {
+              await w.ws.renamePath(dialog.path, path);
+              await w.refreshFiles();
+              if (w.tabs.includes(dialog.path)) {
+                await w.closeTab(dialog.path);
+                await openByPath(path);
+              }
+            }
+            setDialog({ kind: 'none' });
+          }}
+        />
+      )}
+      {dialog.kind === 'settings' && <SettingsDialog onClose={() => setDialog({ kind: 'none' })} />}
+      {dialog.kind === 'history' && <HistoryDialog path={dialog.path} onClose={() => setDialog({ kind: 'none' })} />}
+      {dialog.kind === 'delete' && <DeleteConfirm path={dialog.path} onCancel={() => setDialog({ kind: 'none' })} />}
+    </div>
+  );
+}
+
+export { isMarkdownPath };

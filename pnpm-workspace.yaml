@@ -1,0 +1,8 @@
+packages:
+  - apps/*
+  - packages/*
+
+# 允许执行安装脚本的依赖（esbuild 校验平台二进制需要）
+allowBuilds:
+  esbuild: true
+

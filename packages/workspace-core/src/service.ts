@@ -1,0 +1,374 @@
+import {
+  ExternalChangeError,
+  type MetadataStore,
+  type StorageProvider,
+  type WriteResult,
+} from '@md/storage-contracts';
+import { extForMediaType, sha256Hex } from './hash.js';
+import {
+  WORKSPACE_META_FILE,
+  isMarkdownPath,
+  joinPath,
+  normalizePath,
+  uniquePath,
+} from './paths.js';
+import { decodeText, encodeText, type NewlineKind } from './text.js';
+import { buildTree, type TreeNode } from './tree.js';
+
+export { InvalidPathError } from './paths.js';
+export { buildTree } from './tree.js';
+export type { TreeNode } from './tree.js';
+export { countWords, decodeText, encodeText } from './text.js';
+export type { DecodedText, EncodeOptions, NewlineKind } from './text.js';
+export { sha256Hex } from './hash.js';
+export * from './paths.js';
+
+export interface FileInfo {
+  path: string;
+  size: number;
+  mtimeMs: number;
+  isMarkdown: boolean;
+}
+
+export interface OpenDocument {
+  path: string;
+  text: string;
+  hadBom: boolean;
+  encodingOk: boolean;
+  newline: NewlineKind;
+  mtimeMs: number;
+  size: number;
+}
+
+export interface Revision {
+  id: string;
+  path: string;
+  createdAt: number;
+  source: 'auto' | 'manual' | 'pre-restore';
+  text: string;
+  contentHash: string;
+}
+
+export interface TrashEntry {
+  id: string;
+  path: string;
+  bytes: Uint8Array;
+  deletedAt: number;
+}
+
+export interface WorkspaceManifest {
+  name: string;
+  version: 1;
+  createdAt: number;
+}
+
+const MAX_REVISIONS_PER_DOC = 30;
+const AUTO_REVISION_MIN_INTERVAL_MS = 2 * 60 * 1000;
+const MAX_TRASH_ENTRIES = 50;
+
+const revKey = (path: string) => `rev:${path}`;
+
+/**
+ * 工作区服务：在 StorageProvider 能力接口之上实现文档、附件、回收站、
+ * 历史快照与最近文档。正文始终以 Markdown 原文为准（原文权威）。
+ */
+export class WorkspaceService {
+  private _name: string;
+  private createdAt: number;
+  private initialized = false;
+
+  constructor(
+    public readonly storage: StorageProvider,
+    public readonly metadata: MetadataStore,
+    name = '我的工作区',
+  ) {
+    this._name = name;
+    this.createdAt = Date.now();
+  }
+
+  get name(): string {
+    return this._name;
+  }
+
+  async init(): Promise<void> {
+    if (this.initialized) return;
+    await this.storage.init();
+    try {
+      const raw = await this.storage.read(WORKSPACE_META_FILE);
+      const manifest = JSON.parse(new TextDecoder().decode(raw)) as Partial<WorkspaceManifest>;
+      if (typeof manifest.name === 'string' && manifest.name) this._name = manifest.name;
+      if (typeof manifest.createdAt === 'number') this.createdAt = manifest.createdAt;
+    } catch {
+      await this.storage.write(
+        WORKSPACE_META_FILE,
+        new TextEncoder().encode(
+          JSON.stringify(
+            { name: this._name, version: 1, createdAt: this.createdAt } satisfies WorkspaceManifest,
+            null,
+            2,
+          ),
+        ),
+      );
+    }
+    this.initialized = true;
+  }
+
+  async setName(name: string): Promise<void> {
+    this._name = name;
+    const manifest: WorkspaceManifest = { name, version: 1, createdAt: this.createdAt };
+    await this.storage.write(
+      WORKSPACE_META_FILE,
+      new TextEncoder().encode(JSON.stringify(manifest, null, 2)),
+    );
+  }
+
+  /** 列出全部用户可见文件（排除 .md-editor）。 */
+  async listFiles(): Promise<FileInfo[]> {
+    const stats = await this.storage.list();
+    const out: FileInfo[] = [];
+    for (const s of stats) {
+      if (s.kind !== 'file') continue;
+      if (s.path.startsWith('.md-editor/') || s.path.startsWith('.')) continue;
+      out.push({
+        path: s.path,
+        size: s.size ?? 0,
+        mtimeMs: s.mtimeMs ?? 0,
+        isMarkdown: isMarkdownPath(s.path),
+      });
+    }
+    out.sort((a, b) => a.path.localeCompare(b.path, 'zh-Hans-CN'));
+    return out;
+  }
+
+  async tree(): Promise<TreeNode[]> {
+    return buildTree((await this.listFiles()).map((f) => f.path));
+  }
+
+  async exists(path: string): Promise<boolean> {
+    const normalized = normalizePath(path);
+    const stats = await this.storage.list();
+    return stats.some((s) => s.path === normalized || s.path.startsWith(`${normalized}/`));
+  }
+
+  async readDocument(path: string): Promise<OpenDocument> {
+    const bytes = await this.storage.read(normalizePath(path));
+    const decoded = decodeText(bytes);
+    const stats = await this.storage.list();
+    const stat = stats.find((s) => s.path === path);
+    return {
+      path,
+      text: decoded.text,
+      hadBom: decoded.hadBom,
+      encodingOk: decoded.encodingOk,
+      newline: decoded.newline,
+      mtimeMs: stat?.mtimeMs ?? Date.now(),
+      size: bytes.byteLength,
+    };
+  }
+
+  async writeDocument(
+    path: string,
+    text: string,
+    opts: { newline: NewlineKind; bom: boolean; expectedMtimeMs?: number },
+  ): Promise<WriteResult> {
+    const bytes = encodeText(text, { newline: opts.newline, bom: opts.bom });
+    return this.storage.write(normalizePath(path), bytes, {
+      expectedMtimeMs: opts.expectedMtimeMs,
+    });
+  }
+
+  async createDocument(path: string, text = ''): Promise<FileInfo> {
+    const normalized = normalizePath(path);
+    if (await this.exists(normalized)) {
+      throw new Error(`已存在同名文件或目录：${normalized}`);
+    }
+    const result = await this.writeDocument(normalized, text, { newline: 'lf', bom: false });
+    return { path: normalized, size: result.size, mtimeMs: result.mtimeMs, isMarkdown: isMarkdownPath(normalized) };
+  }
+
+  /** 重命名文件；若 from 是目录前缀则移动整个目录（读-写-删）。 */
+  async renamePath(from: string, to: string): Promise<void> {
+    const src = normalizePath(from);
+    const dst = normalizePath(to);
+    if (src === dst) return;
+    if (dst.startsWith(`${src}/`)) throw new Error('不能把目录移动到其自身内部');
+    if (await this.exists(dst)) throw new Error(`目标已存在：${dst}`);
+
+    const all = await this.listFiles();
+    const isDir = all.some((f) => f.path.startsWith(`${src}/`));
+    const targets = isDir
+      ? all.filter((f) => f.path === src || f.path.startsWith(`${src}/`)).map((f) => f.path)
+      : [src];
+
+    for (const p of targets) {
+      const bytes = await this.storage.read(p);
+      const np = p === src ? dst : `${dst}${p.slice(src.length)}`;
+      await this.storage.write(np, bytes);
+    }
+    for (const p of [...targets].sort((a, b) => b.length - a.length)) {
+      await this.storage.remove(p);
+      const revs = await this.metadata.get<Revision[]>(revKey(p));
+      if (revs) {
+        await this.metadata.delete(revKey(p));
+        const np = p === src ? dst : `${dst}${p.slice(src.length)}`;
+        await this.metadata.set(revKey(np), revs.map((r) => ({ ...r, path: np })));
+      }
+    }
+    await this.rewriteRecents((p) => (p === src ? dst : p.startsWith(`${src}/`) ? `${dst}${p.slice(src.length)}` : p));
+  }
+
+  /** 删除 → 移入回收站（可恢复，计划书 2.1“删除有回收/恢复入口”）。 */
+  async deleteToTrash(path: string): Promise<TrashEntry> {
+    const normalized = normalizePath(path);
+    const bytes = await this.storage.read(normalized);
+    await this.storage.remove(normalized);
+    const entry: TrashEntry = {
+      id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      path: normalized,
+      bytes,
+      deletedAt: Date.now(),
+    };
+    const trash = [...(await this.listTrash())];
+    trash.unshift(entry);
+    await this.metadata.set('trash', trash.slice(0, MAX_TRASH_ENTRIES));
+    await this.rewriteRecents((p) => (p === normalized ? '' : p));
+    return entry;
+  }
+
+  async listTrash(): Promise<TrashEntry[]> {
+    return (await this.metadata.get<TrashEntry[]>('trash')) ?? [];
+  }
+
+  /** 从回收站恢复；目标路径被占用时自动追加 " (1)"。返回实际恢复路径。 */
+  async restoreFromTrash(id: string): Promise<string> {
+    const trash = [...(await this.listTrash())];
+    const entry = trash.find((t) => t.id === id);
+    if (!entry) throw new Error('回收站中找不到该条目');
+    const existing = (await this.listFiles()).map((f) => f.path);
+    const target = uniquePath(existing, entry.path);
+    await this.storage.write(target, entry.bytes);
+    await this.metadata.set('trash', trash.filter((t) => t.id !== id));
+    return target;
+  }
+
+  async purgeTrash(): Promise<void> {
+    await this.metadata.set('trash', []);
+  }
+
+  // ---------- 历史快照 ----------
+
+  async listRevisions(path: string): Promise<Revision[]> {
+    return (await this.metadata.get<Revision[]>(revKey(normalizePath(path)))) ?? [];
+  }
+
+  async addRevision(path: string, text: string, source: Revision['source']): Promise<Revision> {
+    const normalized = normalizePath(path);
+    const revision: Revision = {
+      id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      path: normalized,
+      createdAt: Date.now(),
+      source,
+      text,
+      contentHash: await sha256Hex(text),
+    };
+    const revs = [...(await this.listRevisions(normalized))];
+    revs.unshift(revision);
+    await this.metadata.set(revKey(normalized), revs.slice(0, MAX_REVISIONS_PER_DOC));
+    return revision;
+  }
+
+  /** 自动快照：内容有变化且距上次快照超过间隔时记录。返回是否已记录。 */
+  async maybeAutoRevision(path: string, text: string): Promise<boolean> {
+    const revs = await this.listRevisions(path);
+    const hash = await sha256Hex(text);
+    if (revs[0]?.contentHash === hash) return false;
+    if (revs[0] && Date.now() - revs[0].createdAt < AUTO_REVISION_MIN_INTERVAL_MS) return false;
+    await this.addRevision(path, text, 'auto');
+    return true;
+  }
+
+  /** 恢复历史：先把当前正文存为 pre-restore 快照，再写入历史文本。 */
+  async restoreRevision(path: string, revisionId: string): Promise<void> {
+    const revs = await this.listRevisions(path);
+    const target = revs.find((r) => r.id === revisionId);
+    if (!target) throw new Error('找不到该历史快照');
+    const current = await this.readDocument(path);
+    await this.addRevision(path, current.text, 'pre-restore');
+    await this.writeDocument(path, target.text, {
+      newline: current.newline,
+      bom: current.hadBom,
+    });
+  }
+
+  // ---------- 附件 ----------
+
+  /** 按内容哈希落盘到 assets/，返回相对引用路径（去重）。 */
+  async putAsset(bytes: Uint8Array, mediaType: string): Promise<string> {
+    const hash = await sha256Hex(bytes);
+    const path = `assets/${hash}.${extForMediaType(mediaType)}`;
+    if (!(await this.exists(path))) {
+      await this.storage.write(path, bytes);
+    }
+    return path;
+  }
+
+  readAsset = (path: string): Promise<Uint8Array> => this.storage.read(normalizePath(path));
+
+  // ---------- 最近文档 ----------
+
+  async getRecent(): Promise<string[]> {
+    return (await this.metadata.get<string[]>('recent')) ?? [];
+  }
+
+  async pushRecent(path: string): Promise<void> {
+    const current = await this.getRecent();
+    const next = [path, ...current.filter((p) => p !== path)].slice(0, 12);
+    await this.metadata.set('recent', next);
+  }
+
+  /** 重命名/删除时同步修正最近列表与回收站路径引用。 */
+  private async rewriteRecents(map: (p: string) => string): Promise<void> {
+    const current = await this.getRecent();
+    const next: string[] = [];
+    for (const p of current) {
+      const mapped = map(p);
+      if (mapped && !next.includes(mapped)) next.push(mapped);
+    }
+    await this.metadata.set('recent', next.slice(0, 12));
+  }
+
+  // ---------- 批量 ----------
+
+  /** 导入文件（拖拽/选择器），冲突时自动改名。返回实际写入路径。 */
+  async importFiles(
+    files: Array<{ name: string; bytes: Uint8Array }>,
+    targetDir = '',
+  ): Promise<string[]> {
+    const existing = new Set((await this.listFiles()).map((f) => f.path));
+    const written: string[] = [];
+    for (const f of files) {
+      const cleanName = f.name.split(/[\\/]/).pop() ?? '未命名';
+      const target = uniquePath(existing, targetDir ? joinPath(targetDir, cleanName) : cleanName);
+      existing.add(target);
+      await this.storage.write(target, f.bytes);
+      written.push(target);
+    }
+    return written;
+  }
+
+  /** 全量读取（导出工作区包用），包含 .md-editor 清单但不包含应用私有元数据。 */
+  async readAllFiles(): Promise<Map<string, Uint8Array>> {
+    const stats = await this.storage.list();
+    const out = new Map<string, Uint8Array>();
+    for (const s of stats) {
+      if (s.kind !== 'file') continue;
+      out.set(s.path, await this.storage.read(s.path));
+    }
+    return out;
+  }
+
+  assertNoExternalChange(path: string, err: unknown): never {
+    if (err instanceof ExternalChangeError) throw err;
+    throw err;
+  }
+}

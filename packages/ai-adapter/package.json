@@ -1,0 +1,21 @@
+{
+  "name": "@md/ai-adapter",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "AI 能力接口（仅契约）：最小上下文、显式授权、版本校验与 diff 接受（v1.x 启用）",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.2"
+  }
+}

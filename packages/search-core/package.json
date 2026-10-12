@@ -1,0 +1,21 @@
+{
+  "name": "@md/search-core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "导航与检索：标题大纲、文档内搜索、工作区关键词扫描（中文子串友好）",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.2"
+  }
+}
