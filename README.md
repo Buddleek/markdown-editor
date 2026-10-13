@@ -61,7 +61,7 @@ docs/                  prd · architecture · adr/ · markdown-compatibility · 
 | 安全 | ✅ 基线就位 | 渲染消毒 + 网络图片拦截 + 路径穿越防护；**生产构建注入严格 CSP**（脚本仅 self、对象 src 禁用；Tauri 配置同步）；发布前其余项见 docs/release-checklist.md |
 | 桌面（Tauri 2） | 🟡 骨架可编译 | `apps/native`：Rust 入口、能力白名单、图标、README；本机 `cargo check` 通过（Windows/GNU 工具链实测）；完整打包与运行验证属 M0 收尾 |
 | 移动端 | ⬜ 未开始 | M0 真机验证后决策容器（ADR-0002 停止/切换条件） |
-| 同步 | 🟡 服务端可运行 | `sync-core` 协议+参考实现+HTTP 客户端；`apps/sync-server` 最小可运行（Fastify：设备令牌/操作幂等/游标/墓碑/附件哈希校验/撤销，JSON 持久化 v0）；客户端接线与冲突 UI 属 M4 余项 |
+| 同步 | 🟡 两端可运行 | `sync-core` 协议/参考实现/HTTP 客户端/**同步引擎**；`apps/sync-server` 最小可运行（Fastify：设备令牌/操作幂等/游标/墓碑/附件哈希校验/撤销，JSON 持久化 v0）；应用已接线——设置页连接服务后「立即同步」：推送/拉取/改名/墓碑、双向冲突保留双方（云端版本存「(云端-N)」副本）、游标增量续传；自动后台同步与冲突差异视图属 M4 余项 |
 | AI | 🟡 契约就绪 | `ai-adapter` 仅接口：最小上下文、显式授权、过期校验、diff 接受 |
 
 ⬜ 未开始 · 🟡 接口/骨架就绪 · ✅ 已实现并通过测试
