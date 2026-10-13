@@ -10,6 +10,8 @@ import {
   isMarkdownPath,
   joinPath,
   normalizePath,
+  relativeLink,
+  resolveRelativeLink,
   uniquePath,
 } from './paths.js';
 import { decodeText, encodeText, type NewlineKind } from './text.js';
@@ -69,6 +71,23 @@ const AUTO_REVISION_MIN_INTERVAL_MS = 2 * 60 * 1000;
 const MAX_TRASH_ENTRIES = 50;
 
 const revKey = (path: string) => `rev:${path}`;
+
+/** Markdown 相对链接（含图片）的保守改写：仅当链接解析后命中改名映射时替换。 */
+function rewriteMappedLinks(text: string, docPath: string, mapping: Map<string, string>): string {
+  const newDocPath = mapping.get(docPath) ?? docPath;
+  return text.replace(/(\]\()([^)\s]+)(\))/g, (match, open: string, url: string, close: string) => {
+    if (/^[a-z][a-z0-9+.-]*:/i.test(url) || url.startsWith('#')) return match;
+    try {
+      const abs = resolveRelativeLink(docPath, url);
+      if (!abs || !mapping.has(abs)) return match;
+      const newAbs = mapping.get(abs)!;
+      // 从文档的新位置出发生成相对引用；空格按链接语义转义
+      return `${open}${relativeLink(newDocPath, newAbs).replace(/ /g, '%20')}${close}`;
+    } catch {
+      return match;
+    }
+  });
+}
 
 /**
  * 工作区服务：在 StorageProvider 能力接口之上实现文档、附件、回收站、
@@ -367,16 +386,33 @@ export class WorkspaceService {
   }
 
   /**
-   * 按相对路径批量导入（工作区包恢复）：保留包内目录结构，冲突自动改名，
+   * 按相对路径批量导入（工作区包恢复，R10 两阶段）：
+   * 1. 先为全部条目分配目标路径（冲突自动改名），建立 原路径→新路径 映射；
+   * 2. 再写入；Markdown 文档内的相对链接若指向被改名的包内文件，按映射改写
+   *    为自新位置出发的相对引用——包内引用关系保持，不指向工作区现有无关文档；
    * 非法路径（穿越/绝对路径）抛出 InvalidPathError。
    */
   async importEntries(entries: Array<{ path: string; bytes: Uint8Array }>): Promise<string[]> {
     const existing = new Set((await this.listFiles()).map((f) => f.path));
+    const mapping = new Map<string, string>();
+    for (const entry of entries) {
+      const source = normalizePath(entry.path);
+      const target = uniquePath(existing, source);
+      mapping.set(source, target);
+      existing.add(target);
+    }
     const written: string[] = [];
     for (const entry of entries) {
-      const target = uniquePath(existing, normalizePath(entry.path));
-      existing.add(target);
-      await this.storage.write(target, entry.bytes);
+      const source = normalizePath(entry.path);
+      const target = mapping.get(source)!;
+      let bytes = entry.bytes;
+      if (isMarkdownPath(source)) {
+        const updated = rewriteMappedLinks(decodeText(bytes).text, source, mapping);
+        if (updated !== decodeText(bytes).text) {
+          bytes = encodeText(updated, {});
+        }
+      }
+      await this.storage.write(target, bytes);
       written.push(target);
     }
     return written;

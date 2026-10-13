@@ -99,6 +99,47 @@ test('R02 变体：普通标签切换保留编辑现场', async ({ page }) => {
   await expect(page.locator('.preview-body')).toContainText('R02_SWITCH_TABS_MARKER', { timeout: 10_000 });
 });
 
+test('R09 删除未保存文档：原路径不再出现，回收站包含最新内容', async ({ page }) => {
+  await openWelcome(page);
+  await editorTypeAtEnd(page, '\nR09_DELETE_LATEST');
+
+  // 不等自动保存，悬停文件树并删除
+  const treeItem = page.locator('.tree-item', { hasText: WELCOME }).first();
+  await treeItem.hover();
+  await page.getByRole('button', { name: `删除 ${WELCOME_PATH}` }).click();
+  await page.getByRole('button', { name: '移入回收站' }).click();
+
+  // 标签关闭、树中不再出现
+  await expect(page.getByRole('button', { name: `关闭 ${WELCOME_PATH}` })).toBeHidden();
+  await expect(page.locator('.tree-label', { hasText: WELCOME })).toHaveCount(0);
+
+  // 原路径在 IndexedDB 中不存在；回收站包含最新内容
+  expect(await readDocFromDb(page, WELCOME_PATH)).toBe('(无记录)');
+  const trash = await page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open('md-editor-workspace');
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    return await new Promise<string>((resolve) => {
+      const get = db.transaction('meta', 'readonly').objectStore('meta').get('trash');
+      get.onsuccess = () => {
+        const entries = (get.result ?? []) as Array<{ path: string; bytes: Uint8Array }>;
+        resolve(entries.map((e) => `${e.path}:${new TextDecoder().decode(e.bytes)}`).join('|'));
+      };
+    });
+  });
+  expect(trash).toContain(`${WELCOME_PATH}`);
+  expect(trash).toContain('R09_DELETE_LATEST');
+
+  // 等待自动保存周期并重载：原文件不复活
+  await page.waitForTimeout(1500);
+  await page.reload();
+  await page.waitForTimeout(2000);
+  expect(await readDocFromDb(page, WELCOME_PATH)).toBe('(无记录)');
+  await expect(page.locator('.tree-label', { hasText: WELCOME })).toHaveCount(0);
+});
+
 test('R04 用户允许前远程图片请求数为零', async ({ page }) => {
   let requestsBeforeConsent = 0;
   await page.route(/https?:\/\/review\.invalid\//, (route) => {

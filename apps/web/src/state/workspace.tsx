@@ -55,6 +55,8 @@ interface WorkspaceContextValue {
   activeDoc: OpenDoc | null;
   openDoc: (path: string) => Promise<void>;
   closeTab: (path: string) => Promise<void>;
+  /** 丢弃会话且不做任何写入（删除文档后使用，R09）。 */
+  discardTab: (path: string) => void;
   /** 冲刷指定文档的全部未保存内容；false = 保存失败（内容已保留）。 */
   saveAndFlush: (path: string) => Promise<boolean>;
   /** path 对应的会话是否仍打开（用于编辑器状态缓存的身份校验）。 */
@@ -235,20 +237,25 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   );
 
   /**
-   * 冲刷一个文档的全部未保存内容（R02）：
-   * 1. 取消去抖计时器；若会话仍有未保存版本（含尚未触发自动保存的最新输入），
-   *    显式提交到保存队列；
-   * 2. 等待在途与排队写入全部完成（R03：flush 不提前返回）；
-   * 3. 返回 false 表示保存失败——内容仍保留在会话与队列中，可重试。
+   * 冲刷一个文档的全部未保存内容（R02/R06）：
+   * 取消自动保存计时后，**只要会话不是 clean**（dirty 或 pending——保存进行中
+   * 继续编辑的最新文本也可能尚未入队），就显式提交当前文本与版本到保存队列，
+   * 并循环等待直到全部落盘。flush 完成后若又有编辑（等待期间继续输入），
+   * 下一轮循环会再次提交，直到 clean 或失败。
+   * 返回 false 表示保存失败——内容仍保留在会话与队列中，可重试。
    */
   const saveAndFlush = useCallback(async (path: string): Promise<boolean> => {
     const doc = openDocs.current.get(path);
     if (!doc) return true;
     doc.autosave.cancel();
-    if (doc.session.state === 'dirty') {
+    for (let guard = 0; guard < 5; guard++) {
+      if (doc.session.state === 'error') return false;
+      if (doc.session.state === 'clean') return true;
       doc.queue.submit({ path, text: doc.session.text, version: doc.session.version });
+      const ok = await doc.queue.flush();
+      if (!ok) return false;
     }
-    return doc.queue.flush();
+    return doc.session.state === 'clean';
   }, []);
 
   /**
@@ -285,6 +292,25 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     (path: string, session: EditorSession) => openDocs.current.get(path)?.session === session,
     [],
   );
+
+  /**
+   * 丢弃会话（R09）：删除文档后调用——销毁会话与队列但**不做任何写入**，
+   * 避免关闭流程的保存把未保存内容写回刚删除的原路径。
+   */
+  const discardTab = useCallback((path: string) => {
+    const doc = openDocs.current.get(path);
+    if (doc) {
+      doc.autosave.cancel();
+      doc.queue.dispose();
+      openDocs.current.delete(path);
+      editorStates.current.delete(path);
+    }
+    setTabs((prev) => {
+      const next = prev.filter((p) => p !== path);
+      setActivePath((cur) => (cur === path ? (next[next.length - 1] ?? null) : cur));
+      return next;
+    });
+  }, []);
 
   const setActive = useCallback((path: string) => setActivePath(path), []);
 
@@ -366,6 +392,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       activeDoc,
       openDoc,
       closeTab,
+      discardTab,
       saveAndFlush,
       isSessionOpen,
       setActive,

@@ -204,7 +204,8 @@ export function HistoryDialog(props: { path: string; onClose: () => void }) {
   );
 }
 
-/** 供删除确认使用 */
+/** 供删除确认使用（R09）：删除是完整会话操作——移入回收站后丢弃会话，
+ *  绝不触发关闭时保存把未保存内容写回刚删除的原路径。 */
 export function DeleteConfirm(props: { path: string; onCancel: () => void }) {
   const w = useWorkspace();
   return (
@@ -215,9 +216,17 @@ export function DeleteConfirm(props: { path: string; onCancel: () => void }) {
       danger
       onCancel={props.onCancel}
       onConfirm={async () => {
+        // 顺序（R09）：先把最新内容落盘 → 移入回收站（读到的就是最新字节）→
+        // 丢弃会话且不再有任何写入。保存失败则保留原状并提示。
+        const flushed = await w.saveAndFlush(props.path);
+        if (!flushed) {
+          await w.refreshFiles();
+          props.onCancel();
+          return;
+        }
         await w.ws.deleteToTrash(props.path);
+        w.discardTab(props.path);
         await w.refreshFiles();
-        if (w.activePath === props.path) await w.closeTab(props.path);
         props.onCancel();
       }}
     />

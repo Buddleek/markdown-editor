@@ -191,6 +191,11 @@ describe.skipIf(FASTIFY_MISSING)('SyncHttpClient 真实传输（listen + fetch�
     const uploaded = await client.uploadAttachment(hash, bytes);
     expect(uploaded.attachmentId).toBe(hash);
 
+    // R11：同一附件重复上传——去重命中后直接返回，不再请求空上传会话
+    const uploadedAgain = await client.uploadAttachment(hash, bytes);
+    expect(uploadedAgain.attachmentId).toBe(hash);
+    expect(uploadedAgain.size).toBe(bytes.length);
+
     await app.close();
     await rm(dataDir, { recursive: true, force: true });
   });

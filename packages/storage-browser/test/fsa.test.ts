@@ -2,6 +2,7 @@
 import 'fake-indexeddb/auto';
 import { describe, expect, it } from 'vitest';
 import {
+  ensureWorkspaceId,
   FileSystemAccessStorage,
   OpfsMetadata,
   type DirectoryHandle,
@@ -139,15 +140,68 @@ describe('FileSystemAccessStorage（可授权目录，计划书 1.3/5.4）', () 
 describe('OpfsMetadata（OPFS 私有 KV，注入根句柄测试）', () => {
   it('set → get → delete → keys（跨实例恢复）', async () => {
     const { root } = mockRoot();
-    const meta1 = new OpfsMetadata(Promise.resolve(root));
+    const meta1 = new OpfsMetadata('ws-test', Promise.resolve(root));
     await meta1.set('recent', ['a.md']);
     await meta1.set('trash', [{ id: 't1' }]);
 
     // 模拟重开：新实例从同一根读取
-    const meta2 = new OpfsMetadata(Promise.resolve(root));
+    const meta2 = new OpfsMetadata('ws-test', Promise.resolve(root));
     expect(await meta2.get<string[]>('recent')).toEqual(['a.md']);
     expect((await meta2.keys('tr')).length).toBe(1);
     await meta2.delete('recent');
     expect(await meta2.get('recent')).toBeUndefined();
+  });
+
+  it('R07：不同工作区身份的元数据相互隔离（同名文档也不串用）', async () => {
+    const rootA = mockRoot();
+    const rootB = mockRoot();
+    const metaA = new OpfsMetadata('workspace-A', Promise.resolve(rootA.root));
+    const metaB = new OpfsMetadata('workspace-B', Promise.resolve(rootB.root));
+
+    await metaA.set('rev:note.md', [{ text: 'ONLY_WORKSPACE_A' }]);
+    await metaB.set('rev:note.md', [{ text: 'ONLY_WORKSPACE_B' }]);
+
+    expect((await metaA.get('rev:note.md'))[0].text).toBe('ONLY_WORKSPACE_A');
+    expect((await metaB.get('rev:note.md'))[0].text).toBe('ONLY_WORKSPACE_B');
+
+    // 重开后（新实例）依旧隔离
+    expect((await new OpfsMetadata('workspace-A', Promise.resolve(rootA.root)).get('rev:note.md'))[0].text)
+      .toBe('ONLY_WORKSPACE_A');
+  });
+
+  it('R08：回收站 bytes 跨实例恢复为 Uint8Array（中文/二进制），旧格式兼容', async () => {
+    const { root } = mockRoot();
+    const bytes = new TextEncoder().encode('# 恢复这些字节\n\r\nRESTORE_THESE_BYTES');
+    const meta1 = new OpfsMetadata('ws-bytes', Promise.resolve(root));
+    await meta1.set('trash', [{ id: 't1', path: 'notes/a.md', bytes, deletedAt: 1 }]);
+
+    // 重载（新实例）：bytes 必须还原为等值 Uint8Array
+    const meta2 = new OpfsMetadata('ws-bytes', Promise.resolve(root));
+    const entry = (await meta2.get('trash'))[0];
+    expect(entry.bytes).toBeInstanceOf(Uint8Array);
+    expect(new TextDecoder().decode(entry.bytes)).toBe(new TextDecoder().decode(bytes));
+
+    // 旧格式兼容：JSON.stringify(Uint8Array) 产生的数字键对象也能还原
+    const legacyDir = await (await root.getDirectoryHandle('.md-editor-meta', { create: true }))
+      .getDirectoryHandle('ws-legacy', { create: true });
+    const legacyFile = await legacyDir.getFileHandle('meta.json', { create: true });
+    const legacyWritable = await legacyFile.createWritable();
+    await legacyWritable.write(
+      new TextEncoder().encode(JSON.stringify({ trash: [{ id: 'old', bytes: { 0: 82, 1: 83, 2: 84 } }] })) as BufferSource,
+    );
+    await legacyWritable.close();
+    const meta3 = new OpfsMetadata('ws-legacy', Promise.resolve(root));
+    const legacyEntry = (await meta3.get('trash'))[0];
+    expect(legacyEntry.bytes).toBeInstanceOf(Uint8Array);
+    expect(Array.from(legacyEntry.bytes)).toEqual([82, 83, 84]);
+  });
+
+  it('R07：ensureWorkspaceId 为同一目录返回稳定身份（模拟重开）', async () => {
+    const { root, tree } = mockRoot();
+    const id1 = await ensureWorkspaceId(root);
+    const id2 = await ensureWorkspaceId(root);
+    expect(id1).toBe(id2);
+    // 身份写入目录内（.md-editor/workspace-id），随目录走
+    expect(tree.children.has('.md-editor')).toBe(true);
   });
 });

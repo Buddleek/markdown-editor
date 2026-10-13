@@ -23,7 +23,8 @@ const aliases = Object.fromEntries(
  * 不会出现在产物中）。说明：
  * - KaTeX 字体与全部资源同源（'self'）；mermaid/katex 产生内联 style 属性 →
  *   style-src 保留 'unsafe-inline'（脚本仍严格 self）；
- * - mermaid v11 可能使用 blob worker；图片允许 data/blob（附件预览）；
+ * - mermaid v11 可能使用 blob worker；图片允许 data/blob（附件预览）与 http(s)（用户
+ *   点击"本次加载"后的显式授权加载——授权前拦截由字符串级中和保证，R12）；
  * - ipc: 为 Tauri 2 桌面容器复用本构建产物时的 IPC 通道（Web 部署无副作用）。
  */
 const cspPlugin: Plugin = {
@@ -34,7 +35,7 @@ const cspPlugin: Plugin = {
       "default-src 'self'",
       "script-src 'self'",
       "style-src 'self' 'unsafe-inline'",
-      "img-src 'self' data: blob:",
+      "img-src 'self' data: blob: https: http:",
       "font-src 'self' data:",
       "connect-src 'self' ipc: http://ipc.localhost",
       "media-src 'self' blob:",

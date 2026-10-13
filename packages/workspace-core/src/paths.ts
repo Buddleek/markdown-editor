@@ -83,9 +83,15 @@ export function resolveRelative(baseDir: string, rel: string): string {
  * @throws InvalidPathError 当链接试图逃逸工作区根时
  */
 export function resolveRelativeLink(fromDocPath: string, href: string): string | null {
-  const clean = href.split('#')[0]?.split('?')[0] ?? '';
+  let clean = href.split('#')[0]?.split('?')[0] ?? '';
   if (clean === '') return null;
   if (/^[a-z][a-z0-9+.-]*:/i.test(clean)) return null;
+  // 链接中的空格等按 URL 语义转义（写入端 relativeLink 会转义空格）
+  try {
+    clean = decodeURIComponent(clean);
+  } catch {
+    // 保留原值（含非法百分号序列的链接）
+  }
   const target = clean.startsWith('/')
     ? normalizePath(clean)
     : resolveRelative(dirname(fromDocPath), clean);

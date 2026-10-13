@@ -153,30 +153,42 @@ export class FileSystemAccessStorage implements StorageProvider {
   }
 }
 
-/** 应用私有元数据：OPFS（站点私有存储）下的 JSON KV。 */
+/** 应用私有元数据：OPFS（站点私有存储）下的 JSON KV。
+ *  R07：按工作区身份隔离（.md-editor-meta/<workspaceId>/），不同本地目录
+ *  的历史/回收站/最近文档互不可见；
+ *  R08：二进制值（回收站 bytes）以 base64 可逆编码存储，旧格式（JSON 化的
+ *  数字键对象）在读取时尽力还原，避免升级后无法恢复。 */
 export class OpfsMetadata implements MetadataStore {
   private cache = new Map<string, unknown>();
   private loaded = false;
-  private readonly injectedRoot: Promise<FileSystemDirectoryHandle> | null;
+  private readonly opfsRoot: Promise<FileSystemDirectoryHandle> | null;
+  private readonly workspaceId: string;
 
-  constructor(injectedRoot?: Promise<FileSystemDirectoryHandle>) {
-    this.injectedRoot = injectedRoot ?? null;
+  constructor(workspaceId: string, injectedRoot?: Promise<FileSystemDirectoryHandle>) {
+    this.workspaceId = workspaceId;
+    this.opfsRoot = injectedRoot ?? null;
+  }
+
+  private async dirHandle(): Promise<DirectoryHandle> {
+    const root = this.opfsRoot ?? navigator.storage.getDirectory().then((r) => r as FileSystemDirectoryHandle);
+    const base = (await (await root).getDirectoryHandle('.md-editor-meta', { create: true })) as DirectoryHandle;
+    return base.getDirectoryHandle(this.workspaceId, { create: true }) as Promise<DirectoryHandle>;
   }
 
   private async fileHandle(): Promise<FileSystemFileHandle> {
-    const root =
-      this.injectedRoot ??
-      navigator.storage.getDirectory().then((r) => r as FileSystemDirectoryHandle);
-    const dir = (await (await root).getDirectoryHandle('.md-editor-meta', { create: true })) as DirectoryHandle;
-    return dir.getFileHandle('meta.json', { create: true });
+    return (await this.dirHandle()).getFileHandle('meta.json', { create: true });
   }
 
   private async ensure(): Promise<void> {
     if (this.loaded) return;
     try {
       const file = await (await this.fileHandle()).getFile();
-      const parsed = JSON.parse(await file.text()) as Record<string, unknown>;
-      for (const [k, v] of Object.entries(parsed)) this.cache.set(k, v);
+      const parsed = JSON.parse(await file.text()) as unknown;
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+          this.cache.set(k, reviveMetaValue(v));
+        }
+      }
     } catch {
       // 首次运行没有元数据文件
     }
@@ -185,9 +197,10 @@ export class OpfsMetadata implements MetadataStore {
 
   private async flush(): Promise<void> {
     await this.ensure();
-    const obj = Object.fromEntries(this.cache);
+    const encoded: Record<string, unknown> = {};
+    for (const [k, v] of this.cache) encoded[k] = encodeMetaValue(v);
     const writable = await (await this.fileHandle()).createWritable();
-    await writable.write(new TextEncoder().encode(JSON.stringify(obj)) as BufferSource);
+    await writable.write(new TextEncoder().encode(JSON.stringify(encoded)) as BufferSource);
     await writable.close();
   }
 
@@ -213,6 +226,81 @@ export class OpfsMetadata implements MetadataStore {
     const all = [...this.cache.keys()];
     return prefix ? all.filter((k) => k.startsWith(prefix)) : all;
   }
+}
+
+const BYTES_TAG = '__bytes_b64';
+
+/** 深遍历：Uint8Array → 可 JSON 化的标记对象。 */
+function encodeMetaValue(value: unknown): unknown {
+  if (value instanceof Uint8Array) {
+    return { [BYTES_TAG]: arrayBufferToBase64(value) };
+  }
+  if (Array.isArray(value)) return value.map(encodeMetaValue);
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = encodeMetaValue(v);
+    return out;
+  }
+  return value;
+}
+
+/** 深遍历：标记对象 → Uint8Array；兼容旧格式（JSON 化的数字键字节对象）。 */
+function reviveMetaValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(reviveMetaValue);
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    if (typeof record[BYTES_TAG] === 'string') {
+      return base64ToUint8Array(record[BYTES_TAG] as string);
+    }
+    const keys = Object.keys(record);
+    if (keys.length > 0 && keys.every((k) => /^\d+$/.test(k))) {
+      // 旧格式：JSON.stringify(Uint8Array) 产生的数字键对象
+      const bytes = new Uint8Array(keys.length);
+      for (const k of keys) bytes[Number(k)] = Number(record[k]);
+      return bytes;
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(record)) out[k] = reviveMetaValue(v);
+    return out;
+  }
+  return value;
+}
+
+function arrayBufferToBase64(bytes: Uint8Array): string {
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+function base64ToUint8Array(base64: string): Uint8Array {
+  const bin = atob(base64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+/**
+ * 读取（或首次创建）目录的工作区身份（R07）。
+ * 身份存放在目录内 `.md-editor/workspace-id`——随目录走、与位置无关，
+ * 同名不同位置的目录天然隔离；首次打开时生成并写入。
+ */
+export async function ensureWorkspaceId(root: DirectoryHandle): Promise<string> {
+  const metaDir = (await root.getDirectoryHandle('.md-editor', { create: true })) as DirectoryHandle;
+  try {
+    const file = await (await metaDir.getFileHandle('workspace-id')).getFile();
+    const id = (await file.text()).trim();
+    if (id) return id;
+  } catch {
+    // 不存在：首次打开该目录
+  }
+  const id = crypto.randomUUID();
+  const writable = await (await metaDir.getFileHandle('workspace-id', { create: true })).createWritable();
+  await writable.write(new TextEncoder().encode(id) as BufferSource);
+  await writable.close();
+  return id;
 }
 
 // ---------- 目录句柄持久化（IndexedDB 可存储结构化可克隆的句柄） ----------
@@ -267,5 +355,7 @@ export async function clearDirectoryHandle(): Promise<void> {
 export async function createFileSystemAccessWorkspace(
   root: DirectoryHandle,
 ): Promise<{ storage: FileSystemAccessStorage; metadata: MetadataStore }> {
-  return { storage: new FileSystemAccessStorage(root), metadata: new OpfsMetadata() };
+  // R07：以目录内持久化的工作区身份隔离 OPFS 元数据
+  const workspaceId = await ensureWorkspaceId(root);
+  return { storage: new FileSystemAccessStorage(root), metadata: new OpfsMetadata(workspaceId) };
 }

@@ -90,13 +90,20 @@ export class SyncHttpClient {
     await this.request('POST', `/v1/devices/${encodeURIComponent(deviceId)}/revoke`, {});
   }
 
-  /** 附件三段式：init → 上传字节 → complete（服务器校验哈希后提交，SYNC-04）。 */
+  /** 附件三段式：init → 上传字节 → complete（服务器校验哈希后提交，SYNC-04）。
+   *  服务器命中同哈希秒传去重时直接返回已有附件，不再发起无效上传（R11）。 */
   async uploadAttachment(hash: string, bytes: Uint8Array): Promise<{ attachmentId: string; size: number }> {
-    const { uploadToken } = await this.request<{ uploadToken: string }>('POST', '/v1/attachments/init', {
-      hash,
-      size: bytes.byteLength,
+    const init = await this.request<{
+      uploadToken: string;
+      deduplicated?: boolean;
+      attachmentId?: string;
+    }>('POST', '/v1/attachments/init', { hash, size: bytes.byteLength });
+    if (init.deduplicated && init.attachmentId) {
+      return { attachmentId: init.attachmentId, size: bytes.byteLength };
+    }
+    await this.request('PUT', `/v1/attachments/${encodeURIComponent(init.uploadToken)}`, undefined, { raw: bytes });
+    return this.request<{ attachmentId: string; size: number }>('POST', '/v1/attachments/complete', {
+      uploadToken: init.uploadToken,
     });
-    await this.request('PUT', `/v1/attachments/${encodeURIComponent(uploadToken)}`, undefined, { raw: bytes });
-    return this.request<{ attachmentId: string; size: number }>('POST', '/v1/attachments/complete', { uploadToken });
   }
 }

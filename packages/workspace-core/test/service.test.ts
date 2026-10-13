@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { strToU8, zipSync } from 'fflate';
-import { importWorkspacePackage, WorkspaceService } from '../src/index.js';
+import { importWorkspacePackage, resolveRelativeLink, WorkspaceService } from '../src/index.js';
 import {
   ExternalChangeError,
   type MetadataStore,
@@ -182,6 +182,28 @@ describe('WorkspaceService 文档操作', () => {
     const { ws } = await makeWs();
     const zip = zipSync({ '../evil.md': strToU8('x') });
     await expect(importWorkspacePackage(ws, zip)).rejects.toThrow();
+  });
+
+  it('R10：重名导入后包内引用按映射改写，不指向现有无关文档', async () => {
+    const { ws } = await makeWs();
+    await ws.createDocument('notes/target.md', 'EXISTING_UNRELATED_DOC');
+    const zip = zipSync({
+      'notes/target.md': strToU8('IMPORTED_TARGET'),
+      'notes/source.md': strToU8('[target](target.md) 与 ![附件](../assets/abc.png)'),
+      'assets/abc.png': new Uint8Array([9, 9, 9]),
+    });
+
+    const result = await importWorkspacePackage(ws, zip);
+    // 现有文件保持不变
+    expect((await ws.readDocument('notes/target.md')).text).toBe('EXISTING_UNRELATED_DOC');
+    // 导入的目标被改名
+    expect(result.imported).toContain('notes/target (1).md');
+    // 来源文档的引用按映射改写为从新位置出发的相对路径
+    const source = (await ws.readDocument('notes/source.md')).text;
+    expect(source).toBe('[target](target%20(1).md) 与 ![附件](../assets/abc.png)');
+    // 改写后的链接解析回导入内容（空格转义可逆）
+    expect(resolveRelativeLink('notes/source.md', 'target%20(1).md')).toBe('notes/target (1).md');
+    expect((await ws.readDocument('notes/target (1).md')).text).toBe('IMPORTED_TARGET');
   });
 
   it('workspace.json 清单可写读（跨端迁移标识）', async () => {
