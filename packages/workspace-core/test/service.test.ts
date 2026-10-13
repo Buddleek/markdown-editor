@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { WorkspaceService } from '../src/index.js';
+import { strToU8, zipSync } from 'fflate';
+import { importWorkspacePackage, WorkspaceService } from '../src/index.js';
 import {
   ExternalChangeError,
   type MetadataStore,
@@ -157,6 +158,30 @@ describe('WorkspaceService 文档操作', () => {
     await ws.createDocument('a.md', '');
     const written = await ws.importFiles([{ name: 'a.md', bytes: new TextEncoder().encode('x') }]);
     expect(written).toEqual(['a (1).md']);
+  });
+
+  it('工作区包导入：保留目录结构、冲突改名、跳过 .md-editor（EXPORT-01 逆向）', async () => {
+    const { ws } = await makeWs();
+    await ws.createDocument('notes/欢迎.md', '当前内容');
+    const zip = zipSync({
+      'notes/欢迎.md': strToU8('包内内容'),
+      'notes/新文档.md': strToU8('# 新文档'),
+      'assets/abc.png': new Uint8Array([1, 2, 3]),
+      '.md-editor/workspace.json': strToU8('{"name":"别的机器上的工作区"}'),
+    });
+
+    const result = await importWorkspacePackage(ws, zip);
+    expect(result.imported).toEqual(['notes/欢迎 (1).md', 'notes/新文档.md', 'assets/abc.png']);
+    expect(result.skipped).toEqual(['.md-editor/workspace.json']);
+    // 当前文档不被覆盖；包内同路径内容进了改名副本
+    expect((await ws.readDocument('notes/欢迎.md')).text).toBe('当前内容');
+    expect((await ws.readDocument('notes/欢迎 (1).md')).text).toBe('包内内容');
+  });
+
+  it('工作区包导入：zip 内穿越路径被拒绝', async () => {
+    const { ws } = await makeWs();
+    const zip = zipSync({ '../evil.md': strToU8('x') });
+    await expect(importWorkspacePackage(ws, zip)).rejects.toThrow();
   });
 
   it('workspace.json 清单可写读（跨端迁移标识）', async () => {

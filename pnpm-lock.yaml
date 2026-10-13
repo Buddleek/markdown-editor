@@ -234,6 +234,9 @@ importers:
       '@md/storage-contracts':
         specifier: workspace:*
         version: link:../storage-contracts
+      fflate:
+        specifier: ^0.8.2
+        version: 0.8.3
     devDependencies:
       typescript:
         specifier: ^5.9.2

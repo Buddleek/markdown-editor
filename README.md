@@ -11,7 +11,7 @@ pnpm install          # Node ≥ 20，pnpm ≥ 9
 pnpm dev              # 启动 Web 版（http://localhost:5173）
 pnpm test             # 单元 + 场景测试（Vitest）
 pnpm build            # 构建全部包（含类型检查）
-pnpm e2e              # Playwright 冒烟（先 pnpm exec playwright install chromium）
+pnpm e2e              # Playwright 回归（本地用系统 Edge，CI 用 Chromium）
 
 # 桌面版（需要 Rust 1.77+）
 cd apps/native && pnpm dev
@@ -55,7 +55,7 @@ docs/                  prd · architecture · adr/ · markdown-compatibility · 
 | 基础历史 | ✅ 已实现 | 自动快照（每篇 ≤30 份）+ 恢复前备份 + 历史面板恢复 |
 | 资源管理 | ✅ 已实现 | 粘贴/拖入图片 → `assets/<sha256>.<ext>`；相对路径引用；预览 blob 解析；重名自动加序号 |
 | 导航与搜索 | ✅ 已实现 | 标题大纲（点击跳转）、文档内搜索（Ctrl+F）、工作区文件名+正文检索（中文子串） |
-| 导出与迁移 | ✅ 已实现 | 原始 .md / 消毒 HTML / 工作区 ZIP（含附件与清单） |
+| 导出与迁移 | ✅ 已实现 | 原始 .md / 消毒 HTML / 工作区 ZIP（含附件与清单）；**ZIP 包导入恢复**：保留目录结构、冲突自动改名、跳过应用私有文件、穿越路径防护 |
 | 基础体验 | ✅ 已实现 | 深浅主题（跟随系统）、字号行距、中文界面、快捷键、aria 标签 |
 | Web 离线 | ✅ 已实现 | SW 预缓存 + 更新提示；持久化申请；风险明示（设置页） |
 | 桌面（Tauri 2） | 🟡 骨架可编译 | `apps/native`：Rust 入口、能力白名单、图标、README；本机 `cargo check` 通过（Windows/GNU 工具链实测）；完整打包与运行验证属 M0 收尾 |

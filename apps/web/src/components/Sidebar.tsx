@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
-import { buildTree, basename, dirname, type TreeNode } from '@md/workspace-core';
+import { buildTree, basename, dirname, importWorkspacePackage, type TreeNode } from '@md/workspace-core';
 import { makeSnippet, WorkspaceSearcher } from '@md/search-core';
+import { useToast } from '@md/ui';
 import { useWorkspace } from '../state/workspace.js';
 
 type SideTab = 'files' | 'search' | 'recent' | 'trash';
@@ -46,6 +47,7 @@ export function Sidebar(props: {
 
 function FilesTab(props: { onNewFile: (dir: string) => void; onRenameFile: (p: string) => void; onDeleteFile: (p: string) => void }) {
   const w = useWorkspace();
+  const toast = useToast();
   const tree = useMemo(
     () => buildTree(w.files.map((f) => f.path)),
     [w.files],
@@ -59,14 +61,28 @@ function FilesTab(props: { onNewFile: (dir: string) => void; onRenameFile: (p: s
           <input
             type="file"
             multiple
-            accept=".md,.markdown,.txt,image/*"
+            accept=".md,.markdown,.txt,.zip,image/*"
             style={{ display: 'none' }}
             onChange={async (e) => {
               const list = Array.from(e.target.files ?? []);
-              const imported: Array<{ name: string; bytes: Uint8Array }> = [];
-              for (const f of list) imported.push({ name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) });
-              if (imported.length > 0) await w.ws.importFiles(imported);
-              await w.refreshFiles();
+              try {
+                for (const f of list) {
+                  if (/\.zip$/i.test(f.name)) {
+                    // 工作区包恢复：保留目录结构，冲突改名
+                    // 注意：静态导入。动态 import 会在 Vite 首次预构建依赖时触发页面
+                    // reload，中断本 change handler（用户看到导入静默失败）
+                    const result = await importWorkspacePackage(w.ws, new Uint8Array(await f.arrayBuffer()));
+                    await w.refreshFiles();
+                    toast.show(`已从包导入 ${result.imported.length} 个文件` + (result.skipped.length ? `（跳过 ${result.skipped.length} 个应用内部文件）` : ''), { kind: 'success' });
+                  } else {
+                    const written = await w.ws.importFiles([{ name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) }]);
+                    await w.refreshFiles();
+                    for (const p of written) void w.openDoc(p);
+                  }
+                }
+              } catch (err) {
+                toast.show(`导入失败：${err instanceof Error ? err.message : String(err)}`, { kind: 'error' });
+              }
               e.target.value = '';
             }}
           />

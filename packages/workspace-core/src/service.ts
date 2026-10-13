@@ -22,6 +22,8 @@ export { countWords, decodeText, encodeText } from './text.js';
 export type { DecodedText, EncodeOptions, NewlineKind } from './text.js';
 export { sha256Hex } from './hash.js';
 export * from './paths.js';
+export { importWorkspacePackage } from './import.js';
+export type { ZipImportResult } from './import.js';
 
 export interface FileInfo {
   path: string;
@@ -339,18 +341,42 @@ export class WorkspaceService {
 
   // ---------- 批量 ----------
 
-  /** 导入文件（拖拽/选择器），冲突时自动改名。返回实际写入路径。 */
+  /**
+   * 批量导入（拖拽/选择器），冲突时自动改名。返回实际写入路径。
+   * 文件名中的目录分隔符会被剥离（扁平导入）。
+   */
   async importFiles(
     files: Array<{ name: string; bytes: Uint8Array }>,
     targetDir = '',
   ): Promise<string[]> {
+    const entries = files.map((f) => ({
+      // 剥离来源路径，仅取文件名（用户本地文件的完整路径不可信）
+      path: f.name.split(/[\\/]/).pop() ?? '未命名',
+      bytes: f.bytes,
+    }));
     const existing = new Set((await this.listFiles()).map((f) => f.path));
     const written: string[] = [];
-    for (const f of files) {
-      const cleanName = f.name.split(/[\\/]/).pop() ?? '未命名';
-      const target = uniquePath(existing, targetDir ? joinPath(targetDir, cleanName) : cleanName);
+    for (const entry of entries) {
+      const desired = targetDir ? joinPath(targetDir, entry.path) : entry.path;
+      const target = uniquePath(existing, desired);
       existing.add(target);
-      await this.storage.write(target, f.bytes);
+      await this.storage.write(target, entry.bytes);
+      written.push(target);
+    }
+    return written;
+  }
+
+  /**
+   * 按相对路径批量导入（工作区包恢复）：保留包内目录结构，冲突自动改名，
+   * 非法路径（穿越/绝对路径）抛出 InvalidPathError。
+   */
+  async importEntries(entries: Array<{ path: string; bytes: Uint8Array }>): Promise<string[]> {
+    const existing = new Set((await this.listFiles()).map((f) => f.path));
+    const written: string[] = [];
+    for (const entry of entries) {
+      const target = uniquePath(existing, normalizePath(entry.path));
+      existing.add(target);
+      await this.storage.write(target, entry.bytes);
       written.push(target);
     }
     return written;

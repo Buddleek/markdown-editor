@@ -65,7 +65,6 @@ export function Toolbar({ onSettings, onHistory }: { onSettings: () => void; onH
         <button
           type="button"
           className="tool-btn"
-          disabled={!w.activePath}
           aria-haspopup="menu"
           aria-expanded={exportOpen}
           onClick={() => setExportOpen((v) => !v)}
@@ -83,10 +82,12 @@ export function Toolbar({ onSettings, onHistory }: { onSettings: () => void; onH
             }}
           >
             <button type="button" className="tool-btn" style={{ display: 'block', width: '100%', textAlign: 'left' }}
+              disabled={!w.activePath}
               onClick={async () => { setExportOpen(false); if (w.activePath) await exportDocMarkdown(w.ws, w.activePath); }}>
               当前文档（Markdown）
             </button>
             <button type="button" className="tool-btn" style={{ display: 'block', width: '100%', textAlign: 'left' }}
+              disabled={!w.activePath}
               onClick={async () => { setExportOpen(false); if (w.activePath) await exportDocHtml(w.ws, w.activePath); }}>
               当前文档（HTML）
             </button>
