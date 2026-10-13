@@ -13,6 +13,7 @@
       "@md/search-core": ["../../packages/search-core/src"],
       "@md/storage-browser": ["../../packages/storage-browser/src"],
       "@md/storage-native": ["../../packages/storage-native/src"],
+      "@md/sync-core": ["../../packages/sync-core/src"],
       "@md/ui": ["../../packages/ui/src"]
     }
   },

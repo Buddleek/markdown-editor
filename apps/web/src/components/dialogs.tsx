@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
-import { Button, ConfirmDialog, Modal } from '@md/ui';
+import { Button, ConfirmDialog, Modal, useToast } from '@md/ui';
 import { basename, normalizePath, uniquePath } from '@md/workspace-core';
 import { getStorageEstimate } from '../bootstrap.js';
-import { applySettings, loadSettings, saveSettings, type AppSettings } from '../lib/settings.js';
+import { applySettings, loadSettings, loadSyncSettings, saveSettings, saveSyncSettings, clearSyncSettings, type AppSettings, type SyncSettings } from '../lib/settings.js';
+import { runSync } from '../lib/sync-adapter.js';
 import { useWorkspace } from '../state/workspace.js';
 
 /** 新建 / 重命名共用：输入工作区相对路径。 */
@@ -60,8 +61,13 @@ export function PathDialog(props: {
 
 export function SettingsDialog(props: { onClose: () => void }) {
   const w = useWorkspace();
+  const toast = useToast();
   const [estimate, setEstimate] = useState<{ usage: number; quota: number } | null>(null);
   const [settings, setSettings] = useState(() => loadSettings());
+  const [sync, setSync] = useState<SyncSettings | null>(() => loadSyncSettings());
+  const [serverUrl, setServerUrl] = useState(sync?.serverUrl ?? 'http://127.0.0.1:8787');
+  const [deviceName, setDeviceName] = useState(sync?.deviceName ?? '这台设备');
+  const [syncBusy, setSyncBusy] = useState(false);
 
   useEffect(() => {
     void getStorageEstimate().then(setEstimate);
@@ -120,6 +126,110 @@ export function SettingsDialog(props: { onClose: () => void }) {
         设置即时生效并保存在本机浏览器；视图模式在下次打开时作为默认（窄屏仍优先单栏）。
         自动保存：停止输入约 1 秒后进行。历史快照：保存时自动记录（每篇上限 30 份），可在「历史」面板恢复。
       </p>
+      <hr style={{ border: 'none', borderTop: '1px solid var(--border)', margin: '14px 0' }} />
+
+      {/* ===== 同步（M4 客户端 v0：手动触发） ===== */}
+      <div className="form-inline" style={{ borderBottom: 'none' }}>
+        <label style={{ fontWeight: 600 }}>跨设备同步</label>
+      </div>
+      {sync ? (
+        <>
+          <p className="form-hint">
+            已连接 <strong>{sync.serverUrl}</strong> · 设备「{sync.deviceName}」
+            {sync.lastSyncAt ? ` · 上次同步 ${new Date(sync.lastSyncAt).toLocaleString('zh-CN')}` : ' · 尚未同步过'}
+          </p>
+          <div className="modal-actions" style={{ justifyContent: 'flex-start' }}>
+            <Button
+              variant="primary"
+              disabled={syncBusy}
+              onClick={async () => {
+                setSyncBusy(true);
+                try {
+                  // 同步前冲刷全部打开文档（最新内容先落盘再参与同步）
+                  const flushed = await w.flushAllOpen();
+                  if (!flushed) toast.show('有文档保存失败，本次同步以磁盘内容为准', { kind: 'error' });
+                  const report = await runSync(w.ws, sync);
+                  const stamp = { ...sync, lastSyncAt: Date.now() };
+                  saveSyncSettings(stamp);
+                  setSync(stamp);
+                  await w.refreshFiles();
+                  const parts = [`推送 ${report.pushed}`, `拉取 ${report.pulled}`];
+                  if (report.renamed) parts.push(`改名 ${report.renamed}`);
+                  if (report.deleted) parts.push(`删除 ${report.deleted}`);
+                  if (report.conflicts.length) {
+                    parts.push(`冲突副本 ${report.conflicts.length} 个（${report.conflicts.map((c) => c.conflictPath).join('、')}）`);
+                  }
+                  toast.show(`同步完成：${parts.join('，')}${report.errors.length ? `；另有 ${report.errors.length} 项待处理` : ''}`, {
+                    kind: report.conflicts.length || report.errors.length ? 'info' : 'success',
+                    durationMs: 12000,
+                  });
+                } catch (err) {
+                  toast.show(`同步失败：${err instanceof Error ? err.message : String(err)}`, { kind: 'error' });
+                } finally {
+                  setSyncBusy(false);
+                }
+              }}
+            >
+              {syncBusy ? '同步中…' : '立即同步'}
+            </Button>
+            <Button
+              onClick={() => {
+                clearSyncSettings();
+                setSync(null);
+                toast.show('已停用同步并清除本机令牌');
+              }}
+            >
+              停用同步
+            </Button>
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="form-row">
+            <label htmlFor="sync-url">同步服务地址（自部署，见 apps/sync-server）</label>
+            <input id="sync-url" type="text" value={serverUrl} onChange={(e) => setServerUrl(e.target.value)} placeholder="http://127.0.0.1:8787" />
+          </div>
+          <div className="form-row">
+            <label htmlFor="sync-device">设备名称</label>
+            <input id="sync-device" type="text" value={deviceName} onChange={(e) => setDeviceName(e.target.value)} />
+          </div>
+          <div className="modal-actions" style={{ justifyContent: 'flex-start' }}>
+            <Button
+              variant="primary"
+              disabled={syncBusy || !serverUrl.trim() || !deviceName.trim()}
+              onClick={async () => {
+                setSyncBusy(true);
+                try {
+                  const { SyncHttpClient } = await import('@md/sync-core');
+                  const client = new SyncHttpClient(serverUrl.trim(), null);
+                  const registered = await client.registerDevice(deviceName.trim());
+                  const next: SyncSettings = {
+                    serverUrl: serverUrl.trim(),
+                    deviceName: deviceName.trim(),
+                    deviceId: registered.deviceId,
+                    token: registered.token,
+                    lastSyncAt: null,
+                  };
+                  saveSyncSettings(next);
+                  setSync(next);
+                  toast.show('已连接同步服务并注册本设备');
+                } catch (err) {
+                  toast.show(`连接失败：${err instanceof Error ? err.message : String(err)}`, { kind: 'error' });
+                } finally {
+                  setSyncBusy(false);
+                }
+              }}
+            >
+              连接并注册设备
+            </Button>
+          </div>
+        </>
+      )}
+      <p className="form-hint">
+        同步为手动触发（v0）。双向修改冲突时保留双方：云端版本存为「(云端-N)」副本，本地版本保持原路径，手动合并后再次同步即以新基线推送。
+        设备令牌保存在本机浏览器，属 v0 简化（桌面版将迁移系统凭据库）。
+      </p>
+
       <hr style={{ border: 'none', borderTop: '1px solid var(--border)', margin: '14px 0' }} />
       <p className="form-hint">
         当前保存目标：<strong>{w.storageInfo.displayName}</strong>

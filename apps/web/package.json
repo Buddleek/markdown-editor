@@ -24,6 +24,7 @@
     "@md/storage-browser": "workspace:*",
     "@md/storage-contracts": "workspace:*",
     "@md/storage-native": "workspace:*",
+    "@md/sync-core": "workspace:*",
     "@md/ui": "workspace:*",
     "@md/workspace-core": "workspace:*",
     "codemirror": "^6.0.2",

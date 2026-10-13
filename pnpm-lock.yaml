@@ -90,6 +90,9 @@ importers:
       '@md/storage-native':
         specifier: workspace:*
         version: link:../../packages/storage-native
+      '@md/sync-core':
+        specifier: workspace:*
+        version: link:../../packages/sync-core
       '@md/ui':
         specifier: workspace:*
         version: link:../../packages/ui

@@ -14,6 +14,7 @@ const aliases = Object.fromEntries(
     'search-core',
     'storage-browser',
     'storage-native',
+    'sync-core',
     'ui',
   ].map((name) => [`@md/${name}`, r(`../../packages/${name}/src`)]),
 );

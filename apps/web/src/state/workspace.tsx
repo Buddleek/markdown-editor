@@ -59,6 +59,8 @@ interface WorkspaceContextValue {
   discardTab: (path: string) => void;
   /** 冲刷指定文档的全部未保存内容；false = 保存失败（内容已保留）。 */
   saveAndFlush: (path: string) => Promise<boolean>;
+  /** 冲刷全部打开文档（同步前调用）；false = 至少一个失败。 */
+  flushAllOpen: () => Promise<boolean>;
   /** path 对应的会话是否仍打开（用于编辑器状态缓存的身份校验）。 */
   isSessionOpen: (path: string, session: EditorSession) => boolean;
   setActive: (path: string) => void;
@@ -236,8 +238,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [app, makeQueueWriter],
   );
 
-  /**
-   * 冲刷一个文档的全部未保存内容（R02/R06）：
+  /** 冲刷一个文档的全部未保存内容（R02/R06）：
    * 取消自动保存计时后，**只要会话不是 clean**（dirty 或 pending——保存进行中
    * 继续编辑的最新文本也可能尚未入队），就显式提交当前文本与版本到保存队列，
    * 并循环等待直到全部落盘。flush 完成后若又有编辑（等待期间继续输入），
@@ -257,6 +258,16 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     }
     return doc.session.state === 'clean';
   }, []);
+
+  /** 同步前冲刷全部打开文档；false = 至少一个文档保存失败。 */
+  const flushAllOpen = useCallback(async (): Promise<boolean> => {
+    let allOk = true;
+    for (const path of [...openDocs.current.keys()]) {
+      const ok = await saveAndFlush(path);
+      if (!ok) allOk = false;
+    }
+    return allOk;
+  }, [saveAndFlush]);
 
   /**
    * 关闭标签。保存失败时不关闭：保留标签、会话与未保存内容，提示重试（R02）。
@@ -394,6 +405,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       closeTab,
       discardTab,
       saveAndFlush,
+      flushAllOpen,
       isSessionOpen,
       setActive,
       viewMode,
@@ -411,9 +423,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       updateDocMeta,
     };
   }, [
-    app, canOpenLocal, toast, files, refreshFiles, tabs, activePath, activeDoc, openDoc, closeTab, saveAndFlush,
-    isSessionOpen, setActive, viewMode, outlineOpen, editorEpoch, selection, saveActiveNow,
-    replaceActiveSession, updateDocMeta,
+    app, canOpenLocal, toast, files, refreshFiles, tabs, activePath, activeDoc, openDoc, closeTab, discardTab,
+    saveAndFlush, flushAllOpen, isSessionOpen, setActive, viewMode, outlineOpen, editorEpoch, selection,
+    saveActiveNow, replaceActiveSession, updateDocMeta,
   ]);
 
   // 引导屏（不渲染 children，避免下游访问未就绪的 context）

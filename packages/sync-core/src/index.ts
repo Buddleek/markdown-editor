@@ -243,3 +243,11 @@ export class OperationQueue {
 
 export { SyncHttpClient, SyncHttpError } from './client.js';
 export type { RegisteredDevice } from './client.js';
+export {
+  WorkspaceSyncEngine,
+  sha256HexOf,
+  type SyncEngineState,
+  type SyncFileSource,
+  type SyncReport,
+  type SyncTransport,
+} from './engine.js';
