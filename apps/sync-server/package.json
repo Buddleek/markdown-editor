@@ -1,0 +1,28 @@
+{
+  "name": "@md/sync-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "基础同步服务（M4 最小可运行版）：Fastify 单体 API；文档语义复用 sync-core 参考实现；JSON 文件持久化 v0（PostgreSQL 迁移属后续加固）",
+  "main": "./dist/index.js",
+  "types": "./dist/app.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/app.d.ts",
+      "import": "./dist/app.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "dev": "tsc -p tsconfig.json && node dist/index.js"
+  },
+  "dependencies": {
+    "@md/sync-core": "workspace:*",
+    "fastify": "^5.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.2"
+  }
+}

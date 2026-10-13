@@ -21,7 +21,7 @@ export default defineConfig({
   resolve: { alias: aliases },
   test: {
     environment: 'node',
-    include: ['packages/*/test/**/*.test.ts', 'tests/**/*.test.ts'],
+    include: ['packages/*/test/**/*.test.ts', 'apps/*/test/**/*.test.ts', 'tests/**/*.test.ts'],
     exclude: ['tests/e2e/**'],
   },
 });

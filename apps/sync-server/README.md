@@ -1,27 +1,39 @@
-# apps/sync-server — 基础同步服务（按计划延后）
+# apps/sync-server — 基础同步服务（M4 最小可运行版）
 
-> **当前状态：仅有协议与目录占位，未实现服务端。**
-> 计划书 6.1：MVP 不强制部署服务器；启用同步时才引入「单体 API + PostgreSQL + 持久附件存储」。
-> 不提前实现空壳微服务（计划书 14.2）。
+> **当前状态：最小可运行实现（v0）。** 文档语义复用 `packages/sync-core` 的参考实现
+> （与 `tests/sync-scenarios` 测试同源）；持久化为 JSON 状态文件 + 附件目录；
+> PostgreSQL 与对象存储迁移、限流、账号体系属 M4 后续加固。
 
-## 协议契约（已定义，见 packages/sync-core）
+## 运行
 
-- 操作提交：`POST /v1/sync/operations`（携带 `operationId` / `baseRevision`；同一 `operationId` 重试必须幂等返回同一结果）
-- 增量拉取：`GET /v1/sync/changes?cursor=...`（服务器游标，客户端不得自行构造）
-- 附件：`POST /v1/attachments/init` → `POST /v1/attachments/complete`（哈希校验完成后才提交元数据）
-- 历史：`GET /v1/documents/{id}/revisions`
-- 设备撤销：`POST /v1/devices/{id}/revoke`
+```bash
+pnpm install            # 根目录
+pnpm --filter @md/sync-server dev   # 默认 http://127.0.0.1:8787
+# 环境变量：PORT（默认 8787）、HOST（默认 127.0.0.1）、SYNC_DATA_DIR（默认 ./data）
+```
 
-每个接口都需要：认证、资源归属验证、限流、错误码与审计字段（计划书 6.2）。
+## 接口（计划书 6.2 草案的实现）
 
-## 实现时的技术栈（M4，SYNC-01～05）
+| 接口 | 说明 |
+| --- | --- |
+| `POST /v1/devices/register` | 注册设备，返回 `{deviceId, token}`（免鉴权） |
+| `POST /v1/sync/operations` | 提交操作：`operationId` 幂等、`baseRevision` 事务核对、冲突/墓碑/重命名 |
+| `GET /v1/sync/changes?cursor=&limit=` | 按服务器游标增量拉取（客户端不得自行构造游标） |
+| `GET /v1/documents/:id/revisions` | 单文档变更历史 |
+| `POST /v1/attachments/init` → `PUT /v1/attachments/:token`（octet-stream）→ `POST /v1/attachments/complete` | 附件三段式；哈希校验通过才提交（SYNC-04）；同哈希秒传去重 |
+| `POST /v1/devices/:id/revoke` | 撤销设备，令牌立即失效（SYNC-01 最小版） |
 
-- TypeScript + Fastify 单体 API；PostgreSQL；文件先落服务器卷，需要时再接对象存储。
-- 事务语义必须与 `packages/sync-core` 的 `InMemorySyncServer` 参考实现一致：基线版本核对、
-  幂等表、删除墓碑、冲突保留双方内容；不接受「最后时间戳覆盖」。
-- 测试复用 `tests/sync-scenarios/` 的场景（断网重试、乱序、并发、删除-修改竞态、陈旧设备恢复）。
+鉴权：除注册与健康检查外均需 `Authorization: Bearer <token>`；撤销后令牌即刻失效。
 
-## 安全边界
+## 客户端
 
-- 普通 HTTPS 同步与服务器磁盘加密**不得**宣传为端到端加密（计划书 2.4）。
-- 一个工作区只允许一个主要同步引擎；对外部改写仍执行普通外部冲突保护（计划书 6.4）。
+`packages/sync-core` 提供 `SyncHttpClient`（fetch，浏览器/Node 通用）：
+`registerDevice / applyOperation / listChanges / uploadAttachment / revokeDevice`。
+断网重试队列与冲突 UI 的接线属 M4 客户端引擎（SYNC-02/03 的 UI 部分）。
+
+## 已知边界（如实声明）
+
+- 持久化为单文件 JSON + 附件目录：适合个人自部署验证；并发与规模需要 PostgreSQL/对象存储（后续加固）；
+- 暂未实现：限流、审计字段、账号体系（当前"设备令牌即身份"）、变更日志压缩、
+  端到端加密（不得宣传 HTTPS 为端到端加密，计划书 2.4）；
+- 附件"init 后未上传即重启"的暂存会丢失：客户端按 operationId 重试即可恢复。

@@ -33,6 +33,16 @@ export interface OpResult {
   reason?: string;
 }
 
+/** InMemorySyncServer 的完整状态快照（服务端持久化用）。 */
+export interface SyncServerSnapshot {
+  revisions: Array<[string, number]>;
+  contents: Array<[string, string]>;
+  paths: Array<[string, string]>;
+  tombstones: string[];
+  log: ServerChange[];
+  seen: Array<[string, OpResult]>;
+}
+
 export interface ServerChange {
   documentId: string;
   revision: number;
@@ -42,6 +52,8 @@ export interface ServerChange {
   toPath?: string;
   /** delete 墓碑 */
   deleted: boolean;
+  /** 提交该变更的设备（由认证层归因，可选） */
+  deviceId?: string;
 }
 
 export interface ChangePage {
@@ -79,7 +91,7 @@ export class InMemorySyncServer {
     return next;
   }
 
-  applyOperation(op: SyncOperation): OpResult {
+  applyOperation(op: SyncOperation, meta?: { deviceId?: string }): OpResult {
     const prior = this.seen.get(op.operationId);
     if (prior) return { ...prior, status: prior.status === 'applied' ? 'duplicate' : prior.status };
 
@@ -99,7 +111,7 @@ export class InMemorySyncServer {
       this.bumpRevision(op.documentId);
       this.contents.delete(op.documentId);
       this.tombstones.add(op.documentId);
-      return this.commit(op, { deleted: true });
+      return this.commit(op, { deleted: true }, meta?.deviceId);
     }
 
     if (op.type === 'rename') {
@@ -110,7 +122,7 @@ export class InMemorySyncServer {
       }
       this.paths.set(op.documentId, op.payload.toPath);
       this.bumpRevision(op.documentId);
-      return this.commit(op, { toPath: op.payload.toPath });
+      return this.commit(op, { toPath: op.payload.toPath }, meta?.deviceId);
     }
 
     // upsert
@@ -122,10 +134,10 @@ export class InMemorySyncServer {
     this.tombstones.delete(op.documentId);
     this.contents.set(op.documentId, op.payload.content);
     this.bumpRevision(op.documentId);
-    return this.commit(op, { content: op.payload.content });
+    return this.commit(op, { content: op.payload.content }, meta?.deviceId);
   }
 
-  private commit(op: SyncOperation, extra: Partial<ServerChange>): OpResult {
+  private commit(op: SyncOperation, extra: Partial<ServerChange>, deviceId?: string): OpResult {
     const revision = this.revisions.get(op.documentId) ?? 0;
     const change: ServerChange = {
       documentId: op.documentId,
@@ -133,12 +145,35 @@ export class InMemorySyncServer {
       operationId: op.operationId,
       type: op.type,
       deleted: op.type === 'delete',
+      ...(deviceId ? { deviceId } : {}),
       ...extra,
     };
     this.log.push(change);
     const result: OpResult = { operationId: op.operationId, status: 'applied', revision };
     this.seen.set(op.operationId, result);
     return result;
+  }
+
+  /** 序列化完整服务器状态（JSON 持久化用；与 restoreSnapshot 配对）。 */
+  serialize(): SyncServerSnapshot {
+    return {
+      revisions: [...this.revisions.entries()],
+      contents: [...this.contents.entries()],
+      paths: [...this.paths.entries()],
+      tombstones: [...this.tombstones],
+      log: this.log,
+      seen: [...this.seen.entries()],
+    };
+  }
+
+  /** 恢复序列化状态（服务器重启延续版本与幂等记忆）。 */
+  restoreSnapshot(snapshot: SyncServerSnapshot): void {
+    this.revisions = new Map(snapshot.revisions);
+    this.contents = new Map(snapshot.contents);
+    this.paths = new Map(snapshot.paths);
+    this.tombstones = new Set(snapshot.tombstones);
+    this.log = snapshot.log;
+    this.seen = new Map(snapshot.seen);
   }
 
   /** 按游标拉取变化；cursor 为日志下标的字符串编码。 */
@@ -205,3 +240,6 @@ export class OperationQueue {
     return this.items.size;
   }
 }
+
+export { SyncHttpClient, SyncHttpError } from './client.js';
+export type { RegisteredDevice } from './client.js';
