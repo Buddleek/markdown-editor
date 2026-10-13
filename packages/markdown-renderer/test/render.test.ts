@@ -32,13 +32,12 @@ describe('markdown-renderer 安全管线', () => {
     expect(html).not.toContain('onload');
   });
 
-  it('未知语法按文本保留，不报错不丢失正文', async () => {
-    const html = await renderMarkdown(':::note\n自定义容器\n:::\n\n{{title}} 与 [[双向链接]] 与 ==高亮== 与 $E=mc^2$');
+  it('未支持语法按文本保留，不报错不丢失正文（公式已启用，见下方公式用例）', async () => {
+    const html = await renderMarkdown(':::note\n自定义容器\n:::\n\n{{title}} 与 [[双向链接]] 与 ==高亮==');
     expect(html).toContain('自定义容器');
     expect(html).toContain('{{title}}');
     expect(html).toContain('[[双向链接]]');
     expect(html).toContain('==高亮==');
-    expect(html).toContain('$E=mc^2$');
   });
 
   it('YAML frontmatter 未启用时不崩溃', async () => {
@@ -59,5 +58,33 @@ describe('markdown-renderer 安全管线', () => {
   it('恶意构造（嵌套伪标签）不产生可执行脚本', async () => {
     const html = await renderMarkdown('<scr<script>ipt>alert(9)</script>');
     expect(html).not.toContain('<script');
+  });
+
+  it('行内与块级公式渲染为 KaTeX 输出（NEXT-02）', async () => {
+    // 块级公式需 $$ 独占行（remark-math 语义，与 GitHub/Obsidian 跨行写法一致）
+    const html = await renderMarkdown('质能方程 $E = mc^2$。\n\n$$\n\\int_0^\\infty e^{-x^2}\\,dx\n$$');
+    expect(html).toContain('katex');
+    expect((html.match(/class="katex"/g) ?? []).length).toBe(2);
+    expect(html).toContain('katex-display'); // 块级公式保持展示模式
+    expect(html).toContain('MathML'); // 无障碍 MathML 输出保留
+  });
+
+  it('单行 $$...$$ 按行内公式渲染（如实声明的边界）', async () => {
+    const html = await renderMarkdown('$$E$$');
+    expect(html).toContain('katex');
+    expect(html).not.toContain('katex-display');
+  });
+
+  it('公式中的比较号不产生 HTML 标签（安全）', async () => {
+    const html = await renderMarkdown('$a < b \\quad b > a$');
+    expect(html).not.toContain('<b ');
+    expect(html).not.toContain('<script');
+    expect(html).toContain('katex');
+  });
+
+  it('错误命令降级为红色原文而不是抛异常（errorColor）', async () => {
+    const html = await renderMarkdown('$\\unknowncmd{x}$ 后文仍渲染');
+    expect(html).toContain('#cc0000'); // KaTeX 以 errorColor 标记未知命令
+    expect(html).toContain('后文仍渲染'); // 不阻塞其余内容
   });
 });

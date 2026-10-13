@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Button, ConfirmDialog, Modal } from '@md/ui';
 import { basename, normalizePath, uniquePath } from '@md/workspace-core';
 import { getStorageEstimate } from '../bootstrap.js';
+import { applySettings, loadSettings, saveSettings, type AppSettings } from '../lib/settings.js';
 import { useWorkspace } from '../state/workspace.js';
 
 /** 新建 / 重命名共用：输入工作区相对路径。 */
@@ -60,46 +61,64 @@ export function PathDialog(props: {
 export function SettingsDialog(props: { onClose: () => void }) {
   const w = useWorkspace();
   const [estimate, setEstimate] = useState<{ usage: number; quota: number } | null>(null);
+  const [settings, setSettings] = useState(() => loadSettings());
 
   useEffect(() => {
     void getStorageEstimate().then(setEstimate);
   }, []);
+
+  const update = (patch: Partial<AppSettings>) => {
+    const next = saveSettings(patch);
+    setSettings(next);
+    applySettings(next);
+  };
 
   const fmtBytes = (n: number) => (n > 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MiB` : `${(n / 1024).toFixed(0)} KiB`);
 
   return (
     <Modal title="设置" onClose={props.onClose} width={520}>
       <div className="form-inline">
-        <label htmlFor="font-size">编辑器字号（px）</label>
+        <label htmlFor="font-size">编辑器字号（px，12–24）</label>
         <input
           id="font-size"
           type="number"
           min={12}
           max={24}
-          defaultValue={16}
+          value={settings.editorFontSize}
           style={{ width: 80 }}
-          onChange={(e) =>
-            document.documentElement.style.setProperty('--editor-font-size', `${e.target.value || 16}px`)
-          }
+          onChange={(e) => update({ editorFontSize: Number(e.target.value) || 16 })}
         />
       </div>
       <div className="form-inline">
-        <label htmlFor="line-height">行高</label>
+        <label htmlFor="line-height">行高（1.4–2.4）</label>
         <input
           id="line-height"
           type="number"
           min={1.4}
           max={2.4}
           step={0.1}
-          defaultValue={1.7}
+          value={settings.editorLineHeight}
           style={{ width: 80 }}
-          onChange={(e) =>
-            document.documentElement.style.setProperty('--editor-line-height', e.target.value || '1.7')
-          }
+          onChange={(e) => update({ editorLineHeight: Number(e.target.value) || 1.7 })}
         />
       </div>
+      <div className="form-inline">
+        <label htmlFor="default-view">默认视图模式</label>
+        <select
+          id="default-view"
+          value={settings.viewMode}
+          style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
+          onChange={(e) => update({ viewMode: e.target.value as AppSettings['viewMode'] })}
+        >
+          <option value="source">编辑（源码）</option>
+          <option value="live">实时渲染</option>
+          <option value="split">双栏</option>
+          <option value="preview">预览</option>
+        </select>
+      </div>
       <p className="form-hint">
-        自动保存：停止输入约 1 秒后进行；状态见底部状态栏。历史快照：保存时自动记录（每篇上限 30 份），可在「历史」面板恢复。
+        设置即时生效并保存在本机浏览器；视图模式在下次打开时作为默认（窄屏仍优先单栏）。
+        自动保存：停止输入约 1 秒后进行。历史快照：保存时自动记录（每篇上限 30 份），可在「历史」面板恢复。
       </p>
       <hr style={{ border: 'none', borderTop: '1px solid var(--border)', margin: '14px 0' }} />
       <p className="form-hint">

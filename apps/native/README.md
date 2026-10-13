@@ -33,5 +33,11 @@ pnpm gen:icons   # 根目录执行；正式发布请用 tauri icon 生成完整�
 
 ## 已知边界
 
+- **本机工具链验证记录（2026-10-13，Windows 11 + Rust 1.97 GNU 工具链）**：
+  `cargo check` 通过（tauri 2.12 全依赖树类型与语义检查 OK），但 `cargo build` 链接失败——
+  mingw 的 GNU ld 报 `export ordinal too large: 95371`（windows-rs/tauri 导出符号数超出
+  GNU 链接器的序号上限）。**桌面端需要 MSVC 工具链**：安装 Visual Studio Build Tools
+  （C++ 桌面开发负载）后 `rustup default stable-x86_64-pc-windows-msvc` 再构建。这与
+  Tauri 官方前置要求一致（<https://v2.tauri.app/start/prerequisites/>）。
 - 写入策略当前为 truncate-write；同目录临时文件 + 原子替换需按目标文件系统验证（计划书 5.1，STORE-02/03 的故障注入在 M2 完成）。
 - `csp` 暂为 `null`，发布前必须按 `docs/release-checklist.md` 配置内容安全策略。

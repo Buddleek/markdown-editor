@@ -14,7 +14,8 @@
 | 链接与图片 | 08-links、09-images |
 | 中文专项 | 10-cjk-basic、11-cjk-punct（中文检索专项用例，不以英文分词效果为准） |
 | 编码与换行 | 12-mixed-newline-crlf（CRLF）、13-utf8-bom（BOM）——由 `pnpm gen:fixtures` 生成，字节精确 |
-| 扩展占位 | 14-unknown-syntax、15-math-placeholder、16-mermaid-placeholder、17-footnote-placeholder、23-frontmatter |
+| 公式与图表 | 15-math（KaTeX $/$$$，含错误降级）、16-mermaid（懒加载渲染 + 非法输入降级） |
+| 未支持语法 | 14-unknown-syntax（:::容器/变量/双链/高亮保留原文）、17-footnote-placeholder、23-frontmatter |
 | 内容安全 | 18-html-mixed、19-xss-attempts |
 | 规模 | 20-long-document |
 

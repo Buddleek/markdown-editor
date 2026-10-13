@@ -37,6 +37,14 @@
 - 出现无法在验证预算内稳定解决的阻断问题时：记录复现与成本 → 切换容器 / 先降级源码模式 /
   调整发布范围，不得把问题留到上架前。
 
+## 验证记录（2026-10-13，Windows 桌面）
+
+- Rust 1.97（`x86_64-pc-windows-gnu`）：`cargo check` 通过（tauri 2.12 / tao / webview2-com 全依赖树），
+  `cargo build` 链接失败（GNU ld `export ordinal too large`，windows-rs 导出符号超出 mingw 序号上限）。
+- **结论：Windows 桌面端锁定 MSVC 工具链**（Tauri 官方前置要求）。骨架代码本身已通过完整
+  语义检查，剩余为工具链安装问题而非代码问题；安装 VS Build Tools + `rustup default
+  stable-x86_64-pc-windows-msvc` 后即可继续（DISC-02 的 Windows 部分记录为「代码就绪，工具链待装」）。
+
 ## 后果
 
 - 原生写入策略（临时文件 + 原子替换）必须按目标文件系统逐平台验证（Windows rename 语义不同）；

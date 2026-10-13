@@ -14,6 +14,7 @@ import { WorkspaceService, type FileInfo, type NewlineKind } from '@md/workspace
 import type { StorageProvider } from '@md/storage-contracts';
 import { Button } from '@md/ui';
 import { createAppWorkspace, type StorageDescription } from '../bootstrap.js';
+import { loadSettings, saveSettings } from '../lib/settings.js';
 import { GFM_DEMO_DOC, WELCOME_DOC } from '../lib/seed.js';
 
 export type ViewMode = 'source' | 'live' | 'split' | 'preview';
@@ -89,9 +90,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [files, setFiles] = useState<FileInfo[]>([]);
   const [tabs, setTabs] = useState<string[]>([]);
   const [activePath, setActivePath] = useState<string | null>(null);
-  const [viewMode, setViewMode] = useState<ViewMode>(() =>
-    typeof matchMedia !== 'undefined' && matchMedia('(max-width: 760px)').matches ? 'source' : 'split',
-  );
+  const [viewMode, setViewModeState] = useState<ViewMode>(() => {
+    // 窄屏默认单栏源码（移动布局），否则用持久化偏好
+    if (typeof matchMedia !== 'undefined' && matchMedia('(max-width: 760px)').matches) return 'source';
+    return loadSettings().viewMode;
+  });
   const [outlineOpen, setOutlineOpen] = useState(true);
   const [editorEpoch, setEditorEpoch] = useState(0);
   const [selection, setSelection] = useState<SelectionInfo>({ line: 0, col: 0 });
@@ -229,6 +232,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const setActive = useCallback((path: string) => setActivePath(path), []);
+
+  const setViewMode = useCallback((m: ViewMode) => {
+    setViewModeState(m);
+    saveSettings({ viewMode: m });
+  }, []);
 
   const saveActiveNow = useCallback(() => {
     if (!activePath) return;

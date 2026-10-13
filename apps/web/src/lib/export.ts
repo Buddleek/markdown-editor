@@ -29,7 +29,8 @@ export async function exportDocMarkdown(ws: WorkspaceService, path: string): Pro
   downloadBlob(basename(path), new Blob([toBlobPart(bytes)], { type: 'text/markdown;charset=utf-8' }));
 }
 
-/** 导出消毒后的独立 HTML。相对附件需随工作区包一起导出才可见。 */
+/** 导出消毒后的独立 HTML。相对附件需随工作区包一起导出才可见。
+ *  公式样式（KaTeX）通过 CDN 引入：导出文件自身不含字体资源，离线打开时公式以退化样式显示。 */
 export async function exportDocHtml(ws: WorkspaceService, path: string): Promise<void> {
   const doc = await ws.readDocument(path);
   const body = await renderMarkdown(doc.text);
@@ -39,6 +40,7 @@ export async function exportDocHtml(ws: WorkspaceService, path: string): Promise
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>${escapeHtml(basename(path))}</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.css" crossorigin="anonymous" />
 <style>
 body { font-family: -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif; line-height: 1.7; color: #1c2330; }
 article { max-width: 820px; margin: 0 auto; padding: 32px 20px; }
@@ -47,6 +49,7 @@ code { background: #f0f2f5; border-radius: 4px; padding: 0.15em 0.4em; }
 blockquote { border-left: 3px solid #4f6ef7; margin: 0.8em 0; padding: 0.1em 1em; color: #5c6675; }
 table { border-collapse: collapse; } th, td { border: 1px solid #d9dde3; padding: 6px 12px; }
 img { max-width: 100%; } h1, h2 { border-bottom: 1px solid #d9dde3; padding-bottom: 0.25em; }
+.mermaid-diagram { text-align: center; }
 </style>
 </head>
 <body><article>${body}</article></body>

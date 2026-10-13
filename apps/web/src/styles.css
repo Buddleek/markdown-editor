@@ -270,6 +270,21 @@ button { font-family: inherit; }
 .preview-body .img-blocked button { border: none; background: var(--accent-soft); color: var(--accent); border-radius: 5px; padding: 2px 8px; cursor: pointer; }
 .preview-anchor { scroll-margin-top: 12px; }
 
+/* ===== 公式（KaTeX）与图表（Mermaid） ===== */
+.katex-display { overflow-x: auto; overflow-y: hidden; padding: 4px 0; }
+.mermaid-diagram {
+  margin: 0.8em auto; padding: 8px; text-align: center; overflow-x: auto;
+  background: color-mix(in srgb, var(--panel-alt) 60%, transparent);
+  border: 1px solid var(--border); border-radius: var(--radius);
+}
+.mermaid-diagram svg { max-width: 100%; height: auto; }
+.mermaid-error {
+  margin: 0.8em 0; padding: 8px 12px; border: 1px dashed var(--warn);
+  border-radius: var(--radius); color: var(--text-dim); font-size: 12.5px;
+  overflow-x: auto;
+}
+.mermaid-error code { white-space: pre-wrap; font-family: var(--mono); }
+
 /* ===== 状态栏 ===== */
 .statusbar {
   display: flex; align-items: center; gap: 14px; padding: 4px 12px; font-size: 12px;

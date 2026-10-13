@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { renderMarkdown } from '@md/markdown-renderer';
 import { isMarkdownPath, resolveRelativeLink } from '@md/workspace-core';
+import { useTheme, useToast } from '@md/ui';
 import { useWorkspace } from '../state/workspace.js';
-import { useToast } from '@md/ui';
 import { toBlobPart } from '../lib/export.js';
 
 /** 网络图片默认不自动加载（计划书 9.3）：替换为可点击的占位。 */
@@ -25,10 +25,11 @@ function blockRemoteImage(img: HTMLImageElement, src: string): void {
 export function PreviewPane() {
   const w = useWorkspace();
   const toast = useToast();
-  const doc = w.activeDoc!;
+  const { resolved } = useTheme();
   const containerRef = useRef<HTMLDivElement>(null);
   const objectUrls = useRef<string[]>([]);
   const [html, setHtml] = useState('');
+  const doc = w.activeDoc!;
   const [text, setText] = useState(doc.session.text);
   const snapshot = useSyncExternalStore(doc.session.subscribe, doc.session.getSnapshot);
 
@@ -105,6 +106,64 @@ export function PreviewPane() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [html]);
+
+  // Mermaid 图表：懒加载运行时渲染（NEXT-02）。
+  // - 仅当文档含 mermaid 代码块时才动态 import（渲染资源受限加载）；
+  // - securityLevel: 'strict'（默认）对图源消毒，禁用 click 回调等交互脚本；
+  // - 渲染失败降级为可读源码 + 错误提示，不阻塞其余内容；
+  // - 主题切换时重渲染（依赖 resolved）。
+  useEffect(() => {
+    const root = containerRef.current;
+    if (!root) return;
+    const blocks = Array.from(root.querySelectorAll<HTMLElement>('pre > code.language-mermaid'));
+    if (blocks.length === 0) return;
+    let cancelled = false;
+    let seq = 0;
+
+    void (async () => {
+      try {
+        const { default: mermaid } = await import('mermaid');
+        if (cancelled) return;
+        mermaid.initialize({
+          startOnLoad: false,
+          securityLevel: 'strict',
+          theme: resolved === 'dark' ? 'dark' : 'default',
+        });
+        for (const block of blocks) {
+          if (cancelled) return;
+          const source = block.textContent ?? '';
+          const pre = block.parentElement;
+          if (!pre) continue;
+          try {
+            const { svg } = await mermaid.render(`md-editor-mmd-${++seq}`, source);
+            if (cancelled) return;
+            const holder = document.createElement('div');
+            holder.className = 'mermaid-diagram';
+            holder.setAttribute('role', 'img');
+            holder.setAttribute('aria-label', 'Mermaid 图表');
+            holder.innerHTML = svg; // mermaid 自产的 SVG（strict 模式已消毒）
+            pre.replaceWith(holder);
+          } catch {
+            if (cancelled) return;
+            const fallback = document.createElement('div');
+            fallback.className = 'mermaid-error';
+            const label = document.createElement('span');
+            label.textContent = '图表无法渲染（语法错误或不受支持）：';
+            const code = document.createElement('code');
+            code.textContent = source;
+            fallback.append(label, code);
+            pre.replaceWith(fallback);
+          }
+        }
+      } catch {
+        // mermaid 库加载失败：代码块保持普通展示，不影响阅读
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [html, resolved]);
 
   const onContentClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const anchor = (e.target as HTMLElement).closest('a');
