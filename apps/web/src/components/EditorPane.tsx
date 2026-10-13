@@ -156,12 +156,22 @@ export function EditorPane() {
       EditorView.editable.of(doc.encodingOk),
     ];
 
-    const saved = w.editorStates.get(path) as EditorState | undefined;
-    const state = saved ?? EditorState.create({ doc: session.text, extensions });
+    // R01：缓存的编辑器状态必须与会话身份匹配，否则重开后的新会话会复用
+    // 绑定旧会话/已销毁保存队列的监听器，导致编辑不落盘却显示已保存
+    const cached = w.editorStates.get(path);
+    const state =
+      cached && cached.session === session
+        ? (cached.state as EditorState)
+        : EditorState.create({ doc: session.text, extensions });
     const view = new EditorView({ state, parent: host });
     w.editorViewRef.current = view;
     return () => {
-      w.editorStates.set(path, view.state);
+      // R01：会话已被关闭/替换时不得回存旧状态（closeTab 已删除该条目）
+      if (w.isSessionOpen(path, session)) {
+        w.editorStates.set(path, { session, state: view.state });
+      } else {
+        w.editorStates.delete(path);
+      }
       w.editorViewRef.current = null;
       view.destroy();
       for (const url of assetUrls.current.values()) URL.revokeObjectURL(url);

@@ -5,8 +5,24 @@ import { useTheme, useToast } from '@md/ui';
 import { useWorkspace } from '../state/workspace.js';
 import { toBlobPart } from '../lib/export.js';
 
-/** 网络图片默认不自动加载（计划书 9.3）：替换为可点击的占位。 */
-function blockRemoteImage(img: HTMLImageElement, src: string): void {
+/**
+ * R04：远程图片在 HTML 进入活动 DOM **之前**中和——浏览器对带 src 的 <img>
+ * 一入 DOM 即可能发起请求，事后替换无法撤回已发出的访问。
+ * 字符串级将 src 改写为 data-md-src，渲染出的 <img> 无任何可请求地址；
+ * 用户点击「本次加载」后才通过脚本设置 src 发起请求。
+ */
+function neutralizeRemoteImages(html: string): string {
+  return html.replace(/<img\b[^>]*>/gi, (tag) =>
+    tag.replace(/\ssrc=(["'])((?:https?:)?\/\/[^"']*)\1/i, (_m, quote: string, url: string) => ` data-md-src=${quote}${url}${quote}`),
+  );
+}
+
+/** 远程图片占位符（R04）：img 无 src 挂载；点击「本次加载」后才设置 src。 */
+function attachRemoteImagePlaceholder(img: HTMLImageElement): void {
+  const src = img.getAttribute('data-md-src');
+  if (!src) return;
+  img.removeAttribute('data-md-src');
+  img.setAttribute('data-md-pending', src);
   const placeholder = document.createElement('span');
   placeholder.className = 'img-blocked';
   const label = document.createElement('span');
@@ -14,7 +30,9 @@ function blockRemoteImage(img: HTMLImageElement, src: string): void {
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.textContent = '本次加载';
-  btn.addEventListener('click', () => {
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    e.preventDefault();
     img.src = src;
     placeholder.replaceWith(img);
   });
@@ -43,7 +61,7 @@ export function PreviewPane() {
   useEffect(() => {
     let alive = true;
     void renderMarkdown(text).then((out) => {
-      if (alive) setHtml(out);
+      if (alive) setHtml(neutralizeRemoteImages(out));
     });
     return () => {
       alive = false;
@@ -73,12 +91,14 @@ export function PreviewPane() {
     void (async () => {
       const imgs = Array.from(root.querySelectorAll('img'));
       for (const img of imgs) {
-        const src = img.getAttribute('src') ?? '';
-        if (!src) continue;
-        if (/^(https?:)?\/\//i.test(src)) {
-          blockRemoteImage(img, src);
+        // R04：远程图已在字符串层中和为 data-md-src（未发出任何请求），
+        // 这里替换为占位符，点击「本次加载」才设置 src
+        if (img.hasAttribute('data-md-src')) {
+          attachRemoteImagePlaceholder(img);
           continue;
         }
+        const src = img.getAttribute('src') ?? '';
+        if (!src) continue;
         if (/^(data|blob):/i.test(src)) continue;
         const target = resolveRelativeLink(w.activePath!, src);
         if (!target) continue;
@@ -111,12 +131,14 @@ export function PreviewPane() {
   // - 仅当文档含 mermaid 代码块时才动态 import（渲染资源受限加载）；
   // - securityLevel: 'strict'（默认）对图源消毒，禁用 click 回调等交互脚本；
   // - 渲染失败降级为可读源码 + 错误提示，不阻塞其余内容；
-  // - 主题切换时重渲染（依赖 resolved）。
+  // - R05：渲染成功的容器以 data-md-src 保留图源，主题变化时基于图源重渲染
+  //   （原 pre/code 节点已被替换，不能依赖它们找回图源）。
   useEffect(() => {
     const root = containerRef.current;
     if (!root) return;
     const blocks = Array.from(root.querySelectorAll<HTMLElement>('pre > code.language-mermaid'));
-    if (blocks.length === 0) return;
+    const rendered = Array.from(root.querySelectorAll<HTMLElement>('.mermaid-diagram[data-md-src]'));
+    if (blocks.length === 0 && rendered.length === 0) return;
     let cancelled = false;
     let seq = 0;
 
@@ -129,6 +151,17 @@ export function PreviewPane() {
           securityLevel: 'strict',
           theme: resolved === 'dark' ? 'dark' : 'default',
         });
+        for (const holder of rendered) {
+          const source = holder.getAttribute('data-md-src') ?? '';
+          if (!source) continue;
+          try {
+            const { svg } = await mermaid.render(`md-editor-mmd-${++seq}`, source);
+            if (cancelled) return;
+            holder.innerHTML = svg; // mermaid 自产 SVG（strict 模式已消毒）
+          } catch {
+            // 保持现有图表：重渲染失败不破坏已显示内容
+          }
+        }
         for (const block of blocks) {
           if (cancelled) return;
           const source = block.textContent ?? '';
@@ -141,7 +174,8 @@ export function PreviewPane() {
             holder.className = 'mermaid-diagram';
             holder.setAttribute('role', 'img');
             holder.setAttribute('aria-label', 'Mermaid 图表');
-            holder.innerHTML = svg; // mermaid 自产的 SVG（strict 模式已消毒）
+            holder.setAttribute('data-md-src', source); // R05：保留图源供主题重渲染
+            holder.innerHTML = svg;
             pre.replaceWith(holder);
           } catch {
             if (cancelled) return;

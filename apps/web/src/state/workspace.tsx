@@ -10,9 +10,9 @@ import {
 } from 'react';
 import { AutosaveController, EditorSession, SaveQueue, type SaveRequest } from '@md/editor-core';
 import type { EditorView } from '@codemirror/view';
-import { WorkspaceService, type FileInfo, type NewlineKind } from '@md/workspace-core';
+import { WorkspaceService, basename, type FileInfo, type NewlineKind } from '@md/workspace-core';
 import type { StorageProvider } from '@md/storage-contracts';
-import { Button } from '@md/ui';
+import { Button, useToast } from '@md/ui';
 import { createAppWorkspace, type StorageDescription } from '../bootstrap.js';
 import { loadSettings, saveSettings } from '../lib/settings.js';
 import { GFM_DEMO_DOC, WELCOME_DOC } from '../lib/seed.js';
@@ -47,6 +47,10 @@ interface WorkspaceContextValue {
   activeDoc: OpenDoc | null;
   openDoc: (path: string) => Promise<void>;
   closeTab: (path: string) => Promise<void>;
+  /** 冲刷指定文档的全部未保存内容；false = 保存失败（内容已保留）。 */
+  saveAndFlush: (path: string) => Promise<boolean>;
+  /** path 对应的会话是否仍打开（用于编辑器状态缓存的身份校验）。 */
+  isSessionOpen: (path: string, session: EditorSession) => boolean;
   setActive: (path: string) => void;
 
   viewMode: ViewMode;
@@ -57,7 +61,8 @@ interface WorkspaceContextValue {
   /** 历史恢复后重置编辑器：递增使 <EditorPane key> 重挂 */
   editorEpoch: number;
   bumpEpoch: () => void;
-  editorStates: Map<string, unknown>;
+  /** 编辑器状态缓存：按会话身份绑定，防止重开后复用绑定旧会话的状态（R01）。 */
+  editorStates: Map<string, { session: EditorSession; state: unknown }>;
 
   selection: SelectionInfo;
   setSelection: (s: SelectionInfo) => void;
@@ -80,6 +85,7 @@ export function useWorkspace(): WorkspaceContextValue {
 type BootStatus = 'loading' | 'ready' | 'cancelled-native' | 'error';
 
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
+  const toast = useToast();
   const [status, setStatus] = useState<BootStatus>('loading');
   const [loadError, setLoadError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -100,7 +106,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [selection, setSelection] = useState<SelectionInfo>({ line: 0, col: 0 });
 
   const openDocs = useRef(new Map<string, OpenDoc>());
-  const editorStates = useRef(new Map<string, unknown>());
+  const editorStates = useRef(new Map<string, { session: EditorSession; state: unknown }>());
   const pendingOpens = useRef(new Set<string>());
   const editorViewRef = useRef<EditorView | null>(null);
 
@@ -215,21 +221,57 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [app, makeQueueWriter],
   );
 
-  const closeTab = useCallback(async (path: string) => {
+  /**
+   * 冲刷一个文档的全部未保存内容（R02）：
+   * 1. 取消去抖计时器；若会话仍有未保存版本（含尚未触发自动保存的最新输入），
+   *    显式提交到保存队列；
+   * 2. 等待在途与排队写入全部完成（R03：flush 不提前返回）；
+   * 3. 返回 false 表示保存失败——内容仍保留在会话与队列中，可重试。
+   */
+  const saveAndFlush = useCallback(async (path: string): Promise<boolean> => {
     const doc = openDocs.current.get(path);
-    if (doc) {
-      doc.autosave.cancel();
-      await doc.queue.flush();
-      doc.queue.dispose();
-      openDocs.current.delete(path);
-      editorStates.current.delete(path);
+    if (!doc) return true;
+    doc.autosave.cancel();
+    if (doc.session.state === 'dirty') {
+      doc.queue.submit({ path, text: doc.session.text, version: doc.session.version });
     }
-    setTabs((prev) => {
-      const next = prev.filter((p) => p !== path);
-      setActivePath((cur) => (cur === path ? (next[next.length - 1] ?? null) : cur));
-      return next;
-    });
+    return doc.queue.flush();
   }, []);
+
+  /**
+   * 关闭标签。保存失败时不关闭：保留标签、会话与未保存内容，提示重试（R02）。
+   */
+  const closeTab = useCallback(
+    async (path: string) => {
+      const doc = openDocs.current.get(path);
+      if (doc) {
+        const ok = await saveAndFlush(path);
+        if (!ok) {
+          toast.show(`「${basename(path)}」保存失败，已保留标签与未保存内容`, {
+            kind: 'error',
+            durationMs: 10000,
+            actions: [{ label: '重试', run: () => void doc.queue.retryNow() }],
+          });
+          return;
+        }
+        doc.queue.dispose();
+        openDocs.current.delete(path);
+        editorStates.current.delete(path);
+      }
+      setTabs((prev) => {
+        const next = prev.filter((p) => p !== path);
+        setActivePath((cur) => (cur === path ? (next[next.length - 1] ?? null) : cur));
+        return next;
+      });
+    },
+    [saveAndFlush, toast],
+  );
+
+  /** 会话身份检查：EditorPane 卸载时据此决定是否回存编辑器状态（R01）。 */
+  const isSessionOpen = useCallback(
+    (path: string, session: EditorSession) => openDocs.current.get(path)?.session === session,
+    [],
+  );
 
   const setActive = useCallback((path: string) => setActivePath(path), []);
 
@@ -296,6 +338,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       activeDoc,
       openDoc,
       closeTab,
+      saveAndFlush,
+      isSessionOpen,
       setActive,
       viewMode,
       setViewMode,
@@ -312,8 +356,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       updateDocMeta,
     };
   }, [
-    app, files, refreshFiles, tabs, activePath, activeDoc, openDoc, closeTab, setActive,
-    viewMode, outlineOpen, editorEpoch, selection, saveActiveNow, replaceActiveSession, updateDocMeta,
+    app, files, refreshFiles, tabs, activePath, activeDoc, openDoc, closeTab, saveAndFlush,
+    isSessionOpen, setActive, viewMode, outlineOpen, editorEpoch, selection, saveActiveNow,
+    replaceActiveSession, updateDocMeta,
   ]);
 
   // 引导屏（不渲染 children，避免下游访问未就绪的 context）

@@ -123,6 +123,11 @@ export function App() {
           onCancel={() => setDialog({ kind: 'none' })}
           onSubmit={async (path) => {
             if (path !== dialog.path) {
+              // 先冲刷未保存内容，避免关闭标签时的保存写回旧路径
+              if (w.tabs.includes(dialog.path)) {
+                const flushed = await w.saveAndFlush(dialog.path);
+                if (!flushed) throw new Error('有未保存的更改保存失败：请先重试保存或处理错误');
+              }
               await w.ws.renamePath(dialog.path, path);
               await w.refreshFiles();
               if (w.tabs.includes(dialog.path)) {

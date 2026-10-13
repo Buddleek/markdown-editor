@@ -101,8 +101,48 @@ describe('SaveQueue 串行保存与竞态（STORE-02）', () => {
 
     const flushing = queue.flush();
     d.resolve();
-    await flushing;
+    expect(await flushing).toBe(true);
     expect(writes).toEqual([1, 2]);
+    expect(session.state).toBe('clean');
+  });
+
+  it('R03：慢写入超过旧轮询窗口时 flush 不提前返回，排队版本全部落盘', async () => {
+    const session = new EditorSession('');
+    const writes: string[] = [];
+    const queue = new SaveQueue(session, async (r) => {
+      if (r.version === 1) await new Promise((res) => setTimeout(res, 120)); // 远超旧实现 10×15ms
+      writes.push(r.text);
+    });
+
+    session.applyEdit('v1');
+    queue.submit(req(1, 'v1'));
+    session.applyEdit('v2');
+    queue.submit(req(2, 'v2'));
+
+    const startedAt = Date.now();
+    const ok = await queue.flush();
+    expect(ok).toBe(true);
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(100);
+    expect(writes).toEqual(['v1', 'v2']);
+    expect(session.state).toBe('clean');
+  });
+
+  it('R03：冲刷期间失败返回 false，保留待重试内容与错误状态', async () => {
+    const session = new EditorSession('');
+    let fail = true;
+    const queue = new SaveQueue(session, async () => {
+      if (fail) throw new Error('ENOSPC: 磁盘已满');
+    });
+
+    session.applyEdit('v1');
+    queue.submit(req(1, 'v1'));
+    expect(await queue.flush()).toBe(false);
+    expect(session.state).toBe('error');
+    expect(queue.hasPending).toBe(true); // 内容未被销毁，可重试
+
+    fail = false;
+    expect(await queue.retryNow()).toBe(true);
+    await Deferred.tick();
     expect(session.state).toBe('clean');
   });
 });

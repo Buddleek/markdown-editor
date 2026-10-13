@@ -162,7 +162,8 @@ export type SaveWriter = (req: SaveRequest) => Promise<void>;
  * - 写入失败保留待重试内容与错误状态，绝不静默丢弃或假报成功。
  */
 export class SaveQueue {
-  private inFlightVersion: number | null = null;
+  /** 在途链（含其内部继续处理的排队请求）；null 表示空闲。 */
+  private inflight: Promise<void> | null = null;
   private queued: SaveRequest | null = null;
   private disposed = false;
 
@@ -181,10 +182,12 @@ export class SaveQueue {
 
   submit(req: SaveRequest): void {
     if (this.disposed) return;
-    if (this.inFlightVersion === null) {
+    if (this.inflight === null) {
       // 新请求取代任何过期的排队内容（例如上次失败遗留的旧版本）
       this.queued = null;
-      void this.start(req);
+      this.inflight = this.run(req);
+      // 错误经 session 状态暴露；这里只避免未处理的 Promise 拒绝
+      void this.inflight.catch(() => undefined);
     } else {
       this.queued = req;
     }
@@ -192,7 +195,7 @@ export class SaveQueue {
 
   /** 失败后手动重试；同时把排队内容一并带上。 */
   async retryNow(): Promise<boolean> {
-    if (this.inFlightVersion !== null) return false;
+    if (this.inflight !== null) return false;
     const req = this.queued;
     if (!req) {
       // 无排队内容时以当前会话文本重试（调用方先 applyEdit 过则等价）
@@ -204,26 +207,28 @@ export class SaveQueue {
     }
     this.queued = null;
     this.session.retry();
-    await this.start(req);
+    this.inflight = this.run(req);
+    await this.inflight;
     return true;
   }
 
   /**
-   * 关闭文档前冲刷：等待在途完成，并把排队内容全部提交。
-   * 写入失败（会话进入 error）时停止冲刷，由用户决定重试或放弃。
+   * 关闭文档前冲刷：等待在途链与排队内容**全部完成**（基于写入完成信号，
+   * 无轮询、无次数上限，不会提前返回——R03）。
+   * 返回 false 表示仍有未完成的保存（写入失败且保留了待重试内容），
+   * 调用方不得将其视作保存成功并销毁会话。
    */
-  async flush(): Promise<void> {
-    for (let guard = 0; guard < 10; guard++) {
-      if (this.inFlightVersion !== null) {
-        await new Promise<void>((resolve) => setTimeout(resolve, 15));
-        continue;
-      }
-      if (this.session.state === 'error') break;
-      const req = this.queued;
-      if (!req) break;
-      this.queued = null;
-      await this.start(req);
+  async flush(): Promise<boolean> {
+    while (this.inflight !== null) {
+      await this.inflight;
     }
+    if (this.queued !== null && this.session.state !== 'error') {
+      const req = this.queued;
+      this.queued = null;
+      this.inflight = this.run(req);
+      return this.flush();
+    }
+    return !this.hasPending && this.session.state !== 'error';
   }
 
   dispose(): void {
@@ -231,25 +236,32 @@ export class SaveQueue {
     this.queued = null;
   }
 
-  private async start(req: SaveRequest): Promise<void> {
-    if (this.disposed) return;
-    if (!this.session.beginSave(req.version)) return;
-    this.inFlightVersion = req.version;
-    try {
-      await this.writer(req);
-      this.inFlightVersion = null;
-      this.session.completeSave(req.version);
-      if (this.queued) {
-        const next = this.queued;
-        this.queued = null;
-        await this.start(next);
-      }
-    } catch (err: unknown) {
-      this.inFlightVersion = null;
-      // 保留内容供重试：优先保留更新的排队版本
-      this.queued = this.queued ?? req;
-      this.session.markError(err);
+  /**
+   * 执行一个保存请求；成功后若队列中还有更新的请求则继续串行处理，
+   * 直到队列清空或遇到失败（失败时保留排队内容供重试）。
+   */
+  private async run(req: SaveRequest): Promise<void> {
+    if (this.disposed) {
+      this.inflight = null;
+      return;
     }
+    if (this.session.beginSave(req.version)) {
+      try {
+        await this.writer(req);
+        this.session.completeSave(req.version);
+      } catch (err: unknown) {
+        // 保留内容供重试：优先保留更新的排队版本
+        this.queued = this.queued ?? req;
+        this.session.markError(err);
+      }
+    }
+    if (!this.disposed && this.queued !== null && this.session.state !== 'error') {
+      const next = this.queued;
+      this.queued = null;
+      await this.run(next);
+      return;
+    }
+    this.inflight = null;
   }
 }
 
