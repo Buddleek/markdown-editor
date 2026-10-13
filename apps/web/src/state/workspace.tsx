@@ -13,7 +13,7 @@ import type { EditorView } from '@codemirror/view';
 import { WorkspaceService, basename, type FileInfo, type NewlineKind } from '@md/workspace-core';
 import type { StorageProvider } from '@md/storage-contracts';
 import { Button, useToast } from '@md/ui';
-import { createAppWorkspace, type StorageDescription } from '../bootstrap.js';
+import { createAppWorkspace, canOpenLocalDirectory, openLocalDirectory, reconnectLocalDirectory, type StorageDescription } from '../bootstrap.js';
 import { loadSettings, saveSettings } from '../lib/settings.js';
 import { GFM_DEMO_DOC, WELCOME_DOC } from '../lib/seed.js';
 
@@ -39,6 +39,14 @@ interface WorkspaceContextValue {
   ws: WorkspaceService;
   storage: StorageProvider;
   storageInfo: StorageDescription;
+  /** 当前工作区形态：IndexedDB 浏览器工作区 / 本地授权目录 */
+  workspaceVariant: 'idb' | 'local-directory' | undefined;
+  /** 浏览器是否支持打开本地目录（能力检测） */
+  canOpenLocal: boolean;
+  /** 上次授权目录需要重新授予权限时提供目录名 */
+  reconnectOffer: string | null;
+  openLocalDirectory: () => Promise<void>;
+  reconnectLocal: (dirName: string) => Promise<void>;
   files: FileInfo[];
   refreshFiles: () => Promise<void>;
 
@@ -92,7 +100,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [app, setApp] = useState<{
     ws: WorkspaceService;
     info: StorageDescription;
+    reconnectOffer: string | null;
   } | null>(null);
+  const canOpenLocal = canOpenLocalDirectory();
   const [files, setFiles] = useState<FileInfo[]>([]);
   const [tabs, setTabs] = useState<string[]>([]);
   const [activePath, setActivePath] = useState<string | null>(null);
@@ -129,11 +139,14 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           return;
         }
         const { ws } = boot;
-        if ((await ws.listFiles()).length === 0) {
-          await ws.createDocument('notes/欢迎.md', WELCOME_DOC);
-          await ws.createDocument('notes/GFM 语法示例.md', GFM_DEMO_DOC);
+        // 种子文档仅用于浏览器工作区（本地目录是用户已有内容，绝不写入）
+        if (boot.info.kind === 'native' || boot.info.variant !== 'local-directory') {
+          if ((await ws.listFiles()).length === 0) {
+            await ws.createDocument('notes/欢迎.md', WELCOME_DOC);
+            await ws.createDocument('notes/GFM 语法示例.md', GFM_DEMO_DOC);
+          }
         }
-        setApp({ ws, info: boot.info });
+        setApp({ ws, info: boot.info, reconnectOffer: 'reconnectOffer' in boot ? boot.reconnectOffer ?? null : null });
         setStatus('ready');
       } catch (err) {
         if (!alive) return;
@@ -331,6 +344,21 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       ws: app.ws,
       storage: app.ws.storage,
       storageInfo: app.info,
+      workspaceVariant: app.info.variant,
+      canOpenLocal,
+      reconnectOffer: app.reconnectOffer,
+      openLocalDirectory: async () => {
+        try {
+          const result = await openLocalDirectory();
+          if (result === 'cancelled') toast.show('已取消：未选择目录');
+        } catch (err) {
+          toast.show(`打开本地目录失败：${err instanceof Error ? err.message : String(err)}`, { kind: 'error' });
+        }
+      },
+      reconnectLocal: async (dirName: string) => {
+        const granted = await reconnectLocalDirectory(dirName);
+        if (!granted) toast.show('未获得目录权限：仍使用浏览器工作区', { kind: 'error' });
+      },
       files,
       refreshFiles,
       tabs,
@@ -356,7 +384,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       updateDocMeta,
     };
   }, [
-    app, files, refreshFiles, tabs, activePath, activeDoc, openDoc, closeTab, saveAndFlush,
+    app, canOpenLocal, toast, files, refreshFiles, tabs, activePath, activeDoc, openDoc, closeTab, saveAndFlush,
     isSessionOpen, setActive, viewMode, outlineOpen, editorEpoch, selection, saveActiveNow,
     replaceActiveSession, updateDocMeta,
   ]);

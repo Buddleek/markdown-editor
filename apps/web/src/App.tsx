@@ -85,10 +85,27 @@ export function App() {
                 >
                   新建文档
                 </button>
-                <button type="button" className="btn" onClick={() => setDialog({ kind: 'create', dir: '', suggested: suggestNewPath(w.files.map((f) => f.path), '') })}>
-                  从空白开始
-                </button>
+                {w.canOpenLocal && w.workspaceVariant !== 'local-directory' && (
+                  <button type="button" className="btn" onClick={() => void w.openLocalDirectory()}>
+                    打开本地目录
+                  </button>
+                )}
               </div>
+              {w.reconnectOffer && (
+                <p className="form-hint" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                  上次使用的目录需要重新授权：
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      const dir = w.reconnectOffer;
+                      if (dir) void w.reconnectLocal(dir);
+                    }}
+                  >
+                    重新连接「{w.reconnectOffer}」
+                  </button>
+                </p>
+              )}
               <div className="empty-recent">
                 <p style={{ margin: '8px 0 0' }}>最近文档：</p>
                 {w.files.slice(0, 5).map((f) => (

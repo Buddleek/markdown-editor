@@ -164,3 +164,5 @@ export async function createBrowserWorkspace(): Promise<WorkspaceBootstrap & { s
   await storage.init();
   return { storage, metadata };
 }
+
+export * from './fsa.js';

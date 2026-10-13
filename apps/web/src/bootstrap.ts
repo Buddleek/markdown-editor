@@ -1,6 +1,14 @@
 import { IndexedDbStorage, createBrowserWorkspace } from '@md/storage-browser';
 import { WorkspaceService } from '@md/workspace-core';
 import type { WorkspaceBootstrap } from '@md/storage-contracts';
+import {
+  clearDirectoryHandle,
+  createFileSystemAccessWorkspace,
+  loadDirectoryHandle,
+  saveDirectoryHandle,
+  supportsFileSystemAccess,
+  type DirectoryHandle,
+} from '@md/storage-browser';
 
 /** Tauri 2 运行时检测（@tauri-apps/api 注入的内部对象）。 */
 export function isTauri(): boolean {
@@ -9,6 +17,8 @@ export function isTauri(): boolean {
 
 export interface StorageDescription {
   kind: 'browser' | 'native';
+  /** 'local-directory' 表示 File System Access 授权的本地目录 */
+  variant?: 'idb' | 'local-directory';
   displayName: string;
   /** 持久化申请结果（仅浏览器） */
   persisted: boolean | null;
@@ -19,22 +29,70 @@ export interface AppWorkspace {
   info: StorageDescription;
 }
 
-/** 浏览器环境的存储占用探测（Tauri 环境返回 null）。 */
-let browserEstimate: (() => Promise<{ usage: number; quota: number } | null>) | null = null;
-
-export function getStorageEstimate(): Promise<{ usage: number; quota: number } | null> {
-  return browserEstimate ? browserEstimate() : Promise.resolve(null);
-}
-
 export interface CancelledNative {
   cancelledNative: true;
 }
 
+/** 上次授权的本地目录权限已过期，需要用户重新授予。 */
+export interface ReconnectOffer {
+  reconnectOffer: string;
+}
+
+/** 浏览器缓存的应用私有元数据（与工作区数据分离）。 */
+export interface BrowserPrefs {
+  estimate: () => Promise<{ usage: number; quota: number } | null>;
+}
+
+let browserPrefs: BrowserPrefs | null = null;
+
+/** 浏览器环境的存储占用探测（其他环境返回 null）。 */
+export function getStorageEstimate(): Promise<{ usage: number; quota: number } | null> {
+  return browserPrefs ? browserPrefs.estimate() : Promise.resolve(null);
+}
+
+/** 是否支持在浏览器中打开本地目录（Chromium 系能力）。 */
+export function canOpenLocalDirectory(): boolean {
+  return supportsFileSystemAccess();
+}
+
+/** 打开目录选择器并切换到本地目录工作区（成功后重载生效）。 */
+export async function openLocalDirectory(): Promise<'opened' | 'cancelled' | 'denied'> {
+  try {
+    const { pickLocalDirectory } = await import('@md/storage-browser');
+    const handle = await pickLocalDirectory();
+    await saveDirectoryHandle(handle as FileSystemDirectoryHandle);
+    window.location.reload();
+    return 'opened';
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') return 'cancelled';
+    throw err;
+  }
+}
+
+/** 重新授予上次目录的读写权限。 */
+export async function reconnectLocalDirectory(dirName: string): Promise<'granted' | 'denied'> {
+  const { requestLocalDirectoryPermission } = await import('@md/storage-browser');
+  const handle = await loadDirectoryHandle();
+  if (!handle || handle.name !== dirName) return 'denied';
+  const granted = await requestLocalDirectoryPermission(handle as DirectoryHandle);
+  if (granted) window.location.reload();
+  return granted ? 'granted' : 'denied';
+}
+
+export async function forgetLocalDirectory(): Promise<void> {
+  await clearDirectoryHandle();
+}
+
 /**
- * 平台引导：Tauri 环境走本地目录（用户显式授权），否则浏览器工作区。
- * 原生实现通过动态 import 隔离，浏览器构建不会载入 Tauri 依赖。
+ * 平台引导：
+ * 1. Tauri → 系统目录选择器（storage-native）；
+ * 2. 浏览器 + 上次授权目录且权限仍有效 → 本地目录工作区；
+ * 3. 其余 → 浏览器工作区（IndexedDB）。
+ * 浏览器工作区为空时播种示例文档。
  */
-export async function createAppWorkspace(): Promise<AppWorkspace | CancelledNative> {
+export async function createAppWorkspace(): Promise<
+  (AppWorkspace & { reconnectOffer?: string }) | CancelledNative
+> {
   if (isTauri()) {
     const { createNativeWorkspace, WorkspaceCancelledError } = await import('@md/storage-native');
     let bootstrap: WorkspaceBootstrap;
@@ -54,18 +112,37 @@ export async function createAppWorkspace(): Promise<AppWorkspace | CancelledNati
     };
   }
 
+  // 上次授权的本地目录：权限仍有效则直接使用
+  if (supportsFileSystemAccess()) {
+    const saved = await loadDirectoryHandle();
+    if (saved) {
+      const perm = (await saved.queryPermission?.({ mode: 'readwrite' })) ?? 'prompt';
+      if (perm === 'granted') {
+        const { storage, metadata } = await createFileSystemAccessWorkspace(saved);
+        const ws = new WorkspaceService(storage, metadata, saved.name);
+        await ws.init();
+        return {
+          ws,
+          info: { kind: 'browser', variant: 'local-directory', displayName: storage.displayName, persisted: null },
+        };
+      }
+      // 需要重新授予：先回退浏览器工作区，UI 提供「重新连接」入口
+      const fallback = await browserWorkspace();
+      return { ...fallback, reconnectOffer: saved.name };
+    }
+  }
+
+  return browserWorkspace();
+}
+
+async function browserWorkspace(): Promise<AppWorkspace> {
   const bootstrap = await createBrowserWorkspace();
   const storage = bootstrap.storage as IndexedDbStorage;
-  browserEstimate = () => storage.estimate();
+  browserPrefs = { estimate: () => storage.estimate() };
   const ws = new WorkspaceService(bootstrap.storage, bootstrap.metadata, '我的工作区');
   await ws.init();
   return {
     ws,
-    info: { kind: 'browser', displayName: storage.displayName, persisted: storage.storageInfo.persisted },
+    info: { kind: 'browser', variant: 'idb', displayName: storage.displayName, persisted: storage.storageInfo.persisted },
   };
-}
-
-/** Tauri 下用户取消后重新发起目录选择。 */
-export async function retryNativeWorkspace(): Promise<AppWorkspace | CancelledNative> {
-  return createAppWorkspace();
 }

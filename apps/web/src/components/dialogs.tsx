@@ -150,9 +150,21 @@ export function HistoryDialog(props: { path: string; onClose: () => void }) {
   const reload = () => void w.ws.listRevisions(props.path).then(setRevisions);
   useEffect(reload, [props.path, w.ws]);
 
+  const saveManualSnapshot = async () => {
+    const doc = w.activeDoc;
+    if (!doc || w.activePath !== props.path) return;
+    await w.ws.addRevision(props.path, doc.session.text, 'manual');
+    reload();
+  };
+
   return (
     <Modal title={`历史快照 · ${basename(props.path)}`} onClose={props.onClose} width={640}>
-      {revisions.length === 0 && <p className="side-hint">还没有快照。保存内容变化时会自动记录；也可在未来版本中手动保存。</p>}
+      <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 8 }}>
+        <Button variant="primary" onClick={() => void saveManualSnapshot()}>
+          保存当前快照
+        </Button>
+      </div>
+      {revisions.length === 0 && <p className="side-hint">还没有快照。保存内容变化时会自动记录；也可手动保存。</p>}
       {revisions.map((rev) => (
         <div key={rev.id} className="rev-item">
           <div className="rev-meta">

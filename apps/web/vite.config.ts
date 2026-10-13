@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 
 const r = (p: string) => resolve(import.meta.dirname, p);
@@ -18,9 +18,41 @@ const aliases = Object.fromEntries(
   ].map((name) => [`@md/${name}`, r(`../../packages/${name}/src`)]),
 );
 
+/**
+ * 生产构建注入严格 CSP（发布清单 7.2；dev 模式不受影响——HMR 需要的内联脚本
+ * 不会出现在产物中）。说明：
+ * - KaTeX 字体与全部资源同源（'self'）；mermaid/katex 产生内联 style 属性 →
+ *   style-src 保留 'unsafe-inline'（脚本仍严格 self）；
+ * - mermaid v11 可能使用 blob worker；图片允许 data/blob（附件预览）；
+ * - ipc: 为 Tauri 2 桌面容器复用本构建产物时的 IPC 通道（Web 部署无副作用）。
+ */
+const cspPlugin: Plugin = {
+  name: 'inject-csp',
+  apply: 'build',
+  transformIndexHtml(html) {
+    const csp = [
+      "default-src 'self'",
+      "script-src 'self'",
+      "style-src 'self' 'unsafe-inline'",
+      "img-src 'self' data: blob:",
+      "font-src 'self' data:",
+      "connect-src 'self' ipc: http://ipc.localhost",
+      "media-src 'self' blob:",
+      "worker-src 'self' blob:",
+      "base-uri 'self'",
+      "form-action 'self'",
+      "object-src 'none'",
+    ].join('; ');
+    return html.replace(
+      '<head>',
+      `<head>\n    <meta http-equiv="Content-Security-Policy" content="${csp}" />`,
+    );
+  },
+};
+
 export default defineConfig({
   base: './',
-  plugins: [react()],
+  plugins: [react(), cspPlugin],
   resolve: { alias: aliases },
   server: {
     port: 5173,
