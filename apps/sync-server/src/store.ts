@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { InMemorySyncServer } from '@md/sync-core';
@@ -44,6 +44,17 @@ export class UnknownUploadTokenError extends Error {
   }
 }
 
+export class UploadSizeExceededError extends Error {
+  constructor(public readonly declaredSize: number) {
+    super(`上传内容超过声明的体积（${declaredSize} 字节）`);
+    this.name = 'UploadSizeExceededError';
+  }
+}
+
+/** 单个附件的体积上限（字节）。附件以图片为主，256 MiB 足够宽裕，
+ *  同时防止声明超大 size 后无界累积内存。 */
+export const MAX_ATTACHMENT_BYTES = 256 * 1024 * 1024;
+
 export class SyncStore {
   readonly server = new InMemorySyncServer();
   devices: DeviceRecord[] = [];
@@ -63,25 +74,49 @@ export class SyncStore {
   async load(): Promise<void> {
     await mkdir(this.dataDir, { recursive: true });
     await mkdir(this.attachmentsDir, { recursive: true });
+    let raw: string;
     try {
-      const raw = await readFile(this.stateFile, 'utf8');
+      raw = await readFile(this.stateFile, 'utf8');
+    } catch {
+      return; // 首次启动没有状态文件
+    }
+    try {
       const state = JSON.parse(raw) as PersistedState;
       this.devices = state.devices ?? [];
       this.attachments = new Map(Object.entries(state.attachments ?? {}));
       if (state.server) this.server.restoreSnapshot(state.server);
-    } catch {
-      // 首次启动没有状态文件
+    } catch (err) {
+      // 状态文件损坏：隔离留档并告警，绝不静默当作空状态——否则设备令牌、
+      // 变更日志与附件索引全部丢失，客户端只会看到莫名的 401 和全量重推
+      const quarantine = `${this.stateFile}.corrupt-${Date.now()}`;
+      await rename(this.stateFile, quarantine).catch(() => undefined);
+      console.error(
+        `[sync-server] 状态文件损坏，已隔离到 ${quarantine}（可人工恢复设备令牌/变更日志）。` +
+          `服务以空状态启动。原因：${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 
   async save(): Promise<void> {
+    // 串行化 + 临时文件原子替换（CR07）：前序失败不得毒化队列——本次错误
+    // 返回调用方，链路本身恢复，故障解除后下一次保存可成功
+    const run = this.saving.catch(() => undefined).then(() => this.doSave());
+    this.saving = run;
+    await run;
+  }
+
+  private saving: Promise<void> = Promise.resolve();
+
+  private async doSave(): Promise<void> {
     const state: PersistedState = {
       version: 1,
       devices: this.devices,
       server: this.server.serialize(),
       attachments: Object.fromEntries(this.attachments),
     };
-    await writeFile(this.stateFile, JSON.stringify(state, null, 2), 'utf8');
+    const tmp = `${this.stateFile}.tmp-${process.pid}-${Date.now()}`;
+    await writeFile(tmp, JSON.stringify(state, null, 2), 'utf8');
+    await rename(tmp, this.stateFile);
   }
 
   // ---------- 设备（SYNC-01 最小版：令牌即身份；用户账号体系属后续） ----------
@@ -120,6 +155,10 @@ export class SyncStore {
   stageChunk(uploadToken: string, chunk: Buffer): number {
     const entry = this.staged.get(uploadToken);
     if (!entry) throw new UnknownUploadTokenError();
+    if (entry.buf.length + chunk.length > entry.declaredSize) {
+      this.staged.delete(uploadToken);
+      throw new UploadSizeExceededError(entry.declaredSize);
+    }
     entry.buf = Buffer.concat([entry.buf, chunk]);
     return entry.buf.length;
   }
@@ -141,5 +180,10 @@ export class SyncStore {
 
   hasAttachment(hash: string): boolean {
     return this.attachments.has(hash);
+  }
+
+  /** 读取已提交的附件字节（下载路由用；hash 须先经 64 位十六进制校验）。 */
+  async readAttachment(hash: string): Promise<Buffer> {
+    return readFile(join(this.attachmentsDir, hash));
   }
 }

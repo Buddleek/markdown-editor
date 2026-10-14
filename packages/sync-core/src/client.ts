@@ -106,4 +106,28 @@ export class SyncHttpClient {
       uploadToken: init.uploadToken,
     });
   }
+
+  /** 按哈希下载附件字节（SYNC-04）。 */
+  async downloadAttachment(hash: string): Promise<Uint8Array> {
+    return this.requestBytes(`/v1/attachments/${encodeURIComponent(hash)}`);
+  }
+
+  private async requestBytes(path: string): Promise<Uint8Array> {
+    const headers: Record<string, string> = {};
+    if (this.token) headers.Authorization = `Bearer ${this.token}`;
+    const res = await this.fetchImpl(`${this.baseUrl}${path}`, { headers });
+    if (!res.ok) {
+      let code = 'HTTP_ERROR';
+      let message = `${res.status} ${res.statusText}`;
+      try {
+        const parsed = (await res.json()) as { code?: string; message?: string };
+        code = parsed.code ?? code;
+        message = parsed.message ?? message;
+      } catch {
+        // 非 JSON 错误体
+      }
+      throw new SyncHttpError(res.status, code, message);
+    }
+    return new Uint8Array(await res.arrayBuffer());
+  }
 }

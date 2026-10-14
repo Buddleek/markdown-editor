@@ -1,9 +1,10 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
 import { buildServer } from '../src/app.js';
+import { SyncStore } from '../src/store.js';
 import { SyncHttpClient, type SyncOperation } from '@md/sync-core';
 
 let dirCounter = 0;
@@ -108,14 +109,28 @@ describe.skipIf(FASTIFY_MISSING)('sync-server 集成（inject 无网络）', () 
     const done = await app.inject({ method: 'POST', url: '/v1/attachments/complete', headers: auth, payload: { uploadToken } });
     expect(done.json()).toMatchObject({ attachmentId: hash, size: bytes.length });
 
-    // 哈希不符：声明 size=3 的未提交哈希，上传 4 字节的不同内容
+    // 哈希不符：声明正确的 size，上传同体积的不同内容 → complete 阶段校验拒绝
     const wrongHash = createHash('sha256').update('绝不匹配').digest('hex');
     const init2 = await app.inject({ method: 'POST', url: '/v1/attachments/init', headers: auth, payload: { hash: wrongHash, size: 3 } });
     const t2 = (init2.json() as { uploadToken: string }).uploadToken;
-    await app.inject({ method: 'PUT', url: `/v1/attachments/${t2}`, headers: { ...auth, 'content-type': 'application/octet-stream' }, payload: Buffer.from(' ABC') });
+    await app.inject({ method: 'PUT', url: `/v1/attachments/${t2}`, headers: { ...auth, 'content-type': 'application/octet-stream' }, payload: Buffer.from('ABC') });
     const bad = await app.inject({ method: 'POST', url: '/v1/attachments/complete', headers: auth, payload: { uploadToken: t2 } });
     expect(bad.statusCode).toBe(400);
     expect(bad.json().code).toBe('HASH_MISMATCH');
+
+    // 超过声明体积：PUT 阶段即拒绝（防内存无界累积），会话作废
+    const init3 = await app.inject({ method: 'POST', url: '/v1/attachments/init', headers: auth, payload: { hash: wrongHash, size: 2 } });
+    const t3 = (init3.json() as { uploadToken: string }).uploadToken;
+    const oversize = await app.inject({ method: 'PUT', url: `/v1/attachments/${t3}`, headers: { ...auth, 'content-type': 'application/octet-stream' }, payload: Buffer.from('ABC') });
+    expect(oversize.statusCode).toBe(400);
+    expect(oversize.json().code).toBe('UPLOAD_SIZE_EXCEEDED');
+    const gone = await app.inject({ method: 'POST', url: '/v1/attachments/complete', headers: auth, payload: { uploadToken: t3 } });
+    expect(gone.statusCode).toBe(404);
+
+    // 声明超过上限的附件体积：init 阶段拒绝
+    const huge = await app.inject({ method: 'POST', url: '/v1/attachments/init', headers: auth, payload: { hash: wrongHash, size: 1024 * 1024 * 1024 } });
+    expect(huge.statusCode).toBe(400);
+    expect(huge.json().code).toBe('ATTACHMENT_TOO_LARGE');
     await app.close();
   });
 
@@ -198,5 +213,95 @@ describe.skipIf(FASTIFY_MISSING)('SyncHttpClient 真实传输（listen + fetch�
 
     await app.close();
     await rm(dataDir, { recursive: true, force: true });
+  });
+});
+
+describe('CR07 状态持久化的故障恢复', () => {
+  it('首次落盘失败后，故障解除即可成功保存（队列不毒化）', async () => {
+    const dataDir = await makeDataDir();
+    const store = new SyncStore(dataDir);
+    await store.load();
+    // 故障注入：状态文件路径被目录占用 → 写入失败
+    await mkdir(join(dataDir, 'sync-state.json'));
+    store.registerDevice('device-a');
+    await expect(store.save()).rejects.toThrow();
+    // 故障解除：移除目录，下一次保存成功且内容完整
+    await rm(join(dataDir, 'sync-state.json'), { recursive: true, force: true });
+    await store.save();
+    const raw = JSON.parse(await readFile(join(dataDir, 'sync-state.json'), 'utf8'));
+    expect(raw.version).toBe(1);
+    expect(raw.devices).toHaveLength(1);
+    // 二次故障-恢复循环仍工作
+    await mkdir(join(dataDir, 'sync-state.json'), { recursive: true }).catch(() => undefined);
+    await rm(join(dataDir, 'sync-state.json'), { recursive: true, force: true });
+    store.registerDevice('device-b');
+    await store.save();
+    const raw2 = JSON.parse(await readFile(join(dataDir, 'sync-state.json'), 'utf8'));
+    expect(raw2.devices).toHaveLength(2);
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  it('写入走临时文件 + 原子替换：落盘内容是完整 JSON', async () => {
+    const dataDir = await makeDataDir();
+    const store = new SyncStore(dataDir);
+    await store.load();
+    store.registerDevice('device-x');
+    await store.save();
+    const raw = await readFile(join(dataDir, 'sync-state.json'), 'utf8');
+    expect(() => JSON.parse(raw)).not.toThrow();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+});
+
+describe('SYNC-04 附件通道（上传/去重/下载/协议引用）', () => {
+  it('init → 上传 → complete → 引用 upsert → 下载 roundtrip', async () => {
+    const app = await buildServer({ dataDir: await makeDataDir() });
+    const reg = await app.inject({ method: 'POST', url: '/v1/devices/register', payload: { name: 'dev' } });
+    const { token } = reg.json() as { token: string };
+    const auth = { authorization: `Bearer ${token}` };
+
+    const bytes = new Uint8Array([0, 255, 1, 254, 42, 7, 7, 7]);
+    const hash = createHash('sha256').update(bytes).digest('hex');
+
+    // 三段式上传
+    const init = await app.inject({ method: 'POST', url: '/v1/attachments/init', headers: auth, payload: { hash, size: bytes.length } });
+    expect(init.json().deduplicated).toBeFalsy();
+    const { uploadToken } = init.json() as { uploadToken: string };
+    const put = await app.inject({
+      method: 'PUT', url: `/v1/attachments/${uploadToken}`,
+      headers: { ...auth, 'content-type': 'application/octet-stream' },
+      payload: Buffer.from(bytes),
+    });
+    expect(put.statusCode).toBe(200);
+    const complete = await app.inject({ method: 'POST', url: '/v1/attachments/complete', headers: auth, payload: { uploadToken } });
+    expect(complete.json()).toMatchObject({ attachmentId: hash, size: bytes.length });
+
+    // 附件引用 upsert（content 与 attachmentHash 二选一）
+    const upsert = await app.inject({
+      method: 'POST', url: '/v1/sync/operations', headers: auth,
+      payload: op({ operationId: 'att-1', documentId: 'img.png', payload: { attachmentHash: hash } }),
+    });
+    expect(upsert.json()).toMatchObject({ status: 'applied', revision: 1 });
+    const both = await app.inject({
+      method: 'POST', url: '/v1/sync/operations', headers: auth,
+      payload: op({ operationId: 'att-2', documentId: 'x.md', payload: { content: 'a', attachmentHash: hash } }),
+    });
+    expect(both.json().status).toBe('rejected');
+
+    // 秒传去重：重复 init 同哈希直接返回已有附件（R11）
+    const init2 = await app.inject({ method: 'POST', url: '/v1/attachments/init', headers: auth, payload: { hash, size: bytes.length } });
+    expect(init2.json().deduplicated).toBe(true);
+
+    // 下载走真实 HTTP（inject 按文本解码响应体，无法验证二进制）：
+    // 同时覆盖 SyncHttpClient.downloadAttachment 的成功与错误路径
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    const base = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;
+    const client = new SyncHttpClient(base, token);
+    const downloaded = await client.downloadAttachment(hash);
+    expect(Array.from(downloaded)).toEqual(Array.from(bytes));
+    await expect(client.downloadAttachment('0'.repeat(64))).rejects.toMatchObject({ status: 404 });
+    await expect(client.downloadAttachment('not-a-hash')).rejects.toMatchObject({ status: 400 });
+
+    await app.close();
   });
 });

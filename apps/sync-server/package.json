@@ -18,6 +18,7 @@
     "dev": "tsc -p tsconfig.json && node dist/index.js"
   },
   "dependencies": {
+    "@fastify/cors": "^11.3.1",
     "@md/sync-core": "workspace:*",
     "fastify": "^5.2.0"
   },

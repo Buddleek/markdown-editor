@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { InMemorySyncServer, WorkspaceSyncEngine, type SyncFileSource } from '../src/index.js';
+import { InMemorySyncServer, WorkspaceSyncEngine, parseAttachmentRef, sha256HexOf, type SyncFileSource } from '../src/index.js';
 
 // ---------- 内存文件源 ----------
 
@@ -38,6 +38,25 @@ function serverTransport(server: InMemorySyncServer, deviceId: string) {
       Promise.resolve(server.applyOperation(op, { deviceId })),
     listChanges: (cursor?: string, limit?: number) => Promise.resolve(server.listChanges(cursor ?? '0', limit ?? 200)),
   };
+}
+
+/** 共享附件存储（模拟服务端附件寻址存储）+ 按设备生成传输。 */
+function makeAttachmentTransports(server: InMemorySyncServer) {
+  const attachments = new Map<string, Uint8Array>();
+  const make = (deviceId: string) => ({
+    ...serverTransport(server, deviceId),
+    uploadAttachment: async (bytes: Uint8Array) => {
+      const h = await sha256HexOf(bytes);
+      attachments.set(h, bytes);
+      return h;
+    },
+    downloadAttachment: async (h: string) => {
+      const b = attachments.get(h);
+      if (!b) throw new Error(`附件不存在：${h}`);
+      return b;
+    },
+  });
+  return { attachments, make };
 }
 
 const OTHER = 'device-other';
@@ -156,5 +175,420 @@ describe('WorkspaceSyncEngine（计划书 6.3 最小闭环）', () => {
     expect(source.files.has('未修改.md')).toBe(false);
     expect(source.files.has('有修改.md')).toBe(true);
     expect(report.errors.some((e) => e.includes('有修改.md'))).toBe(true);
+  });
+
+  it('冲突副本基线为 0：用户编辑副本后可以正常推送（不再死循环冲突）', async () => {
+    const server = new InMemorySyncServer();
+    const source = memSource({ 'x.md': '基线' });
+    const engine = new WorkspaceSyncEngine(source, serverTransport(server, SELF), SELF);
+    await engine.syncNow();
+
+    source.files.set('x.md', new TextEncoder().encode('本地的新版本'));
+    server.applyOperation(
+      { operationId: 'o-other', documentId: 'x.md', baseRevision: 1, type: 'upsert', payload: { content: '云端的新版本' }, clientTime: 0 },
+      { deviceId: OTHER },
+    );
+    const report = await engine.syncNow();
+    expect(report.conflicts).toHaveLength(1);
+    const conflictPath = report.conflicts[0].conflictPath;
+
+    // 用户决定采用云端版本：编辑副本（模拟手动合并）后再次同步应推送成功
+    source.files.set(conflictPath, new TextEncoder().encode('云端的新版本（已合并）'));
+    const merged = await engine.syncNow();
+    // 待上传的本地主稿与合并后的副本都会被推送（本地稿不再被基线错误扣住）
+    expect(merged.pushed).toBe(2);
+    expect(merged.errors).toEqual([]);
+    expect(server.content(conflictPath)).toBe('云端的新版本（已合并）');
+  });
+
+  it('CR01 冲突后的本地独有稿不被远端更新覆盖，最终可同步到其他设备', async () => {
+    const server = new InMemorySyncServer();
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+    // A、B 两端同步同一份 BASE
+    const sourceA = memSource({ 'doc.md': 'BASE' });
+    const engineA = new WorkspaceSyncEngine(sourceA, serverTransport(server, SELF), SELF);
+    await engineA.syncNow();
+    server.applyOperation({ operationId: 'b1', documentId: 'doc.md', baseRevision: 1, type: 'upsert', payload: { content: 'REMOTE_V2' }, clientTime: 0 }, { deviceId: OTHER });
+
+    // A 本地改成独有稿后同步 → 推送冲突，云端内容入副本
+    sourceA.files.set('doc.md', enc.encode('UNIQUE_LOCAL_DRAFT'));
+    const r1 = await engineA.syncNow();
+    expect(r1.conflicts).toHaveLength(1);
+    expect(dec.decode(sourceA.files.get('doc.md')!)).toBe('UNIQUE_LOCAL_DRAFT');
+
+    // B 又上传 REMOTE_V3，A 再次同步
+    server.applyOperation({ operationId: 'b2', documentId: 'doc.md', baseRevision: 2, type: 'upsert', payload: { content: 'REMOTE_V3' }, clientTime: 0 }, { deviceId: OTHER });
+    const r2 = await engineA.syncNow();
+    // 本地独有稿始终保留；新的云端版本入新副本
+    expect(dec.decode(sourceA.files.get('doc.md')!)).toBe('UNIQUE_LOCAL_DRAFT');
+    expect(dec.decode(sourceA.files.get(r2.conflicts[0].conflictPath)!)).toBe('REMOTE_V3');
+
+    // 云端不再变化后：待上传的本地稿以下一版基线成功推送
+    const r3 = await engineA.syncNow();
+    expect(r3.pushed).toBe(1);
+    expect(r3.conflicts).toHaveLength(0);
+    expect(server.content('doc.md')).toBe('UNIQUE_LOCAL_DRAFT');
+
+    // 另一设备能同步到所选内容
+    const sourceB = memSource({});
+    const engineB = new WorkspaceSyncEngine(sourceB, serverTransport(server, 'device-b'), 'device-b');
+    await engineB.syncNow();
+    expect(dec.decode(sourceB.files.get('doc.md')!)).toBe('UNIQUE_LOCAL_DRAFT');
+  });
+
+  it('CR01 拉取侧冲突同样记录待上传状态，本地稿不被后续远端更新覆盖', async () => {
+    const server = new InMemorySyncServer();
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+    const source = memSource({ 'x.md': '基线' });
+    const engine = new WorkspaceSyncEngine(source, serverTransport(server, SELF), SELF);
+    await engine.syncNow();
+
+    // 本地未推送的修改 + 远端修改同时存在：拉取侧走「保留双方」
+    source.files.set('x.md', enc.encode('本地未推送的稿'));
+    server.applyOperation({ operationId: 'o1', documentId: 'x.md', baseRevision: 1, type: 'upsert', payload: { content: '云端版本' }, clientTime: 0 }, { deviceId: OTHER });
+    const r1 = await engine.syncNow();
+    expect(r1.conflicts).toHaveLength(1);
+    expect(dec.decode(source.files.get('x.md')!)).toBe('本地未推送的稿');
+
+    // 远端再更新：本地独有稿仍不被覆盖
+    server.applyOperation({ operationId: 'o2', documentId: 'x.md', baseRevision: 2, type: 'upsert', payload: { content: '云端第二版' }, clientTime: 0 }, { deviceId: OTHER });
+    await engine.syncNow();
+    expect(dec.decode(source.files.get('x.md')!)).toBe('本地未推送的稿');
+
+    // 云端稳定后，本地稿成功上传
+    const r3 = await engine.syncNow();
+    expect(r3.pushed).toBe(1);
+    expect(server.content('x.md')).toBe('本地未推送的稿');
+  });
+
+  it('CR05 改名后继续编辑、再改名、删除都能以稳定身份同步', async () => {
+    const server = new InMemorySyncServer();
+    const enc = new TextEncoder();
+    const source = memSource({ 'old.md': 'v1' });
+    const engine = new WorkspaceSyncEngine(source, serverTransport(server, SELF), SELF);
+    await engine.syncNow(); // old.md → rev1
+
+    // 改名 old.md → new.md
+    source.files.delete('old.md');
+    source.files.set('new.md', enc.encode('v1'));
+    const r1 = await engine.syncNow();
+    expect(r1.renamed).toBe(1);
+    expect(server.path('old.md')).toBe('new.md');
+
+    // 编辑 new.md 并同步：必须以原 documentId 提交（否则服务器判冲突死循环）
+    source.files.set('new.md', enc.encode('v2'));
+    const r2 = await engine.syncNow();
+    expect(r2.pushed).toBe(1);
+    expect(r2.errors).toEqual([]);
+    expect(server.revision('old.md')).toBe(3);
+
+    // 再改名 new.md → final.md
+    source.files.delete('new.md');
+    source.files.set('final.md', enc.encode('v2'));
+    const r3 = await engine.syncNow();
+    expect(r3.renamed).toBe(1);
+    expect(server.path('old.md')).toBe('final.md');
+
+    // 删除 → 墓碑仍以原身份提交
+    source.files.delete('final.md');
+    const r4 = await engine.syncNow();
+    expect(r4.deleted).toBe(1);
+    expect(server.isTombstoned('old.md')).toBe(true);
+
+    // 另一台设备（含离线期间的历史变更）能完整重放
+    const sourceB = memSource({});
+    const engineB = new WorkspaceSyncEngine(sourceB, serverTransport(server, 'device-b'), 'device-b');
+    const reportB = await engineB.syncNow();
+    expect(reportB.errors).toEqual([]);
+    expect(sourceB.files.has('old.md')).toBe(false);
+    expect(sourceB.files.has('new.md')).toBe(false);
+    expect(sourceB.files.has('final.md')).toBe(false);
+  });
+
+  it('拉取 rename 目标被占用：不覆盖本地文件，提示冲突', async () => {
+    // 服务器侧唯一约束会先拒绝这类改名（见 sync-scenarios），客户端守卫
+    // 针对的是竞态窗口：变更已入日志，本地随后又出现了同路径文件。
+    // 这里用直连 transport 构造该变更。
+    const enc = new TextEncoder();
+    const hash = (s: string) => sha256HexOf(enc.encode(s));
+    const source = memSource({ 'a.md': 'a 的内容', 'b.md': 'b 的内容' });
+    source.meta.set('sync', {
+      cursor: '0',
+      files: {
+        'a.md': { hash: await hash('a 的内容'), revision: 1 },
+        'b.md': { hash: await hash('b 的内容'), revision: 1 },
+      },
+    });
+    const transport = {
+      applyOperation: () => Promise.resolve({ operationId: 'x', status: 'applied' as const, revision: 1 }),
+      listChanges: () =>
+        Promise.resolve({
+          cursor: '1',
+          hasMore: false,
+          changes: [
+            {
+              documentId: 'a.md',
+              revision: 2,
+              operationId: null,
+              type: 'rename' as const,
+              toPath: 'b.md',
+              deleted: false,
+              deviceId: OTHER,
+            },
+          ],
+        }),
+    };
+    const engine = new WorkspaceSyncEngine(source, transport, SELF);
+
+    const report = await engine.syncNow();
+    expect(report.errors.some((e) => e.includes('b.md'))).toBe(true);
+    // 本地 b.md 的内容不被覆盖
+    expect(new TextDecoder().decode(source.files.get('b.md')!)).toBe('b 的内容');
+    expect(new TextDecoder().decode(source.files.get('a.md')!)).toBe('a 的内容');
+  });
+
+  it('推送阶段完成即落盘状态：拉取中断后重试不重推已成功内容', async () => {
+    const server = new InMemorySyncServer();
+    const source = memSource({ 'a.md': '内容' });
+    let failChanges = false;
+    const transport = {
+      applyOperation: (op: Parameters<InMemorySyncServer['applyOperation']>[0]) =>
+        Promise.resolve(server.applyOperation(op, { deviceId: SELF })),
+      listChanges: (cursor?: string, limit?: number) => {
+        if (failChanges) return Promise.reject(new Error('网络中断'));
+        return Promise.resolve(server.listChanges(cursor ?? '0', limit ?? 200));
+      },
+    };
+    const engine = new WorkspaceSyncEngine(source, transport, SELF);
+
+    failChanges = true;
+    const first = await engine.syncNow().catch(() => null);
+    expect(first).toBeNull(); // 拉取阶段网络中断
+    failChanges = false;
+    // 推送的状态已持久化：restore 后基线为 1（若未落盘则会以基线 0 重推 → 冲突）
+    const state = source.meta.get('sync') as { files: Record<string, { revision: number }> };
+    expect(state.files['a.md'].revision).toBe(1);
+    expect(server.revision('a.md')).toBe(1);
+
+    failChanges = false;
+    const retried = await engine.syncNow();
+    expect(retried.pushed).toBe(0);
+    expect(retried.conflicts).toHaveLength(0);
+    expect(retried.errors).toEqual([]);
+  });
+});
+
+describe('SYNC-04 附件通道（二进制文档同步）', () => {
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  const pngV1 = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0xff, 0xfe, 0x00, 0x0d]);
+  const pngV2 = new Uint8Array([9, 9, 0x89, 0x50, 0x0a]);
+
+  it('二进制推送 → 其他设备拉取，字节完全一致', async () => {
+    const server = new InMemorySyncServer();
+    const { make } = makeAttachmentTransports(server);
+    const sourceA = memSource({});
+    sourceA.files.set('assets/logo.png', pngV1);
+    sourceA.files.set('notes/a.md', enc.encode('纯文本照旧'));
+    const engineA = new WorkspaceSyncEngine(sourceA, make(SELF), SELF);
+
+    const r1 = await engineA.syncNow();
+    expect(r1.pushed).toBe(2);
+    expect(r1.errors).toEqual([]);
+    // 服务器端以附件引用登记（字节不在变更日志里明文传输）
+    expect(server.content('assets/logo.png')!.startsWith('__attachment__:')).toBe(true);
+
+    const sourceB = memSource({});
+    const engineB = new WorkspaceSyncEngine(sourceB, make(OTHER), OTHER);
+    const r2 = await engineB.syncNow();
+    expect(r2.pulled).toBe(2);
+    expect(Array.from(sourceB.files.get('assets/logo.png')!)).toEqual(Array.from(pngV1));
+
+    // B 更新二进制 → A 拉取新版本
+    sourceB.files.set('assets/logo.png', pngV2);
+    await engineB.syncNow();
+    const r3 = await engineA.syncNow();
+    expect(r3.pulled).toBe(1);
+    expect(Array.from(sourceA.files.get('assets/logo.png')!)).toEqual(Array.from(pngV2));
+  });
+
+  it('二进制冲突：云端字节入副本，本地稿保留并可再上传', async () => {
+    const server = new InMemorySyncServer();
+    const { make } = makeAttachmentTransports(server);
+    const sourceA = memSource({});
+    sourceA.files.set('assets/logo.png', pngV1);
+    const engineA = new WorkspaceSyncEngine(sourceA, make(SELF), SELF);
+    await engineA.syncNow(); // rev1
+
+    // 其他设备先拉到 v1 基线，再上传 v2（rev2）
+    const sourceB = memSource({});
+    sourceB.files.set('assets/logo.png', pngV1);
+    const engineB = new WorkspaceSyncEngine(sourceB, make(OTHER), OTHER);
+    await engineB.syncNow();
+    sourceB.files.set('assets/logo.png', pngV2);
+    await engineB.syncNow();
+
+    // A 本地改二进制后同步 → 推送冲突：云端 v2 入副本，本地保留
+    const localDraft = new Uint8Array([0xaa, 0xbb, 0xcc]);
+    sourceA.files.set('assets/logo.png', localDraft);
+    const r1 = await engineA.syncNow();
+    expect(r1.conflicts).toHaveLength(1);
+    expect(Array.from(sourceA.files.get('assets/logo.png')!)).toEqual(Array.from(localDraft));
+    expect(Array.from(sourceA.files.get(r1.conflicts[0].conflictPath)!)).toEqual(Array.from(pngV2));
+
+    // 云端稳定后：本地稿（二进制）成功上传
+    const r2 = await engineA.syncNow();
+    expect(r2.pushed).toBe(1);
+    expect(parseAttachmentRef(server.content('assets/logo.png')!)).toBe(await sha256HexOf(localDraft));
+  });
+
+  it('传输不支持附件通道：二进制跳过并给出可读错误', async () => {
+    const server = new InMemorySyncServer();
+    const source = memSource({});
+    source.files.set('assets/logo.png', pngV1);
+    const engine = new WorkspaceSyncEngine(source, serverTransport(server, SELF), SELF);
+    const report = await engine.syncNow();
+    expect(report.pushed).toBe(0);
+    expect(report.errors[0]).toContain('不支持附件通道');
+  });
+});
+
+describe('第四轮修复回归（墓碑复活 / 附件校验）', () => {
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+
+  it('远端删除 + 本地待上传稿：以墓碑版本为基线复活上传，不再永久卡死', async () => {
+    const server = new InMemorySyncServer();
+    const sourceA = memSource({ 'doc.md': 'BASE' });
+    const engineA = new WorkspaceSyncEngine(sourceA, serverTransport(server, SELF), SELF);
+    await engineA.syncNow(); // rev1
+
+    // B 上传 v2 → A 本地改稿同步产生冲突（localPending 基线=云端 v2）
+    server.applyOperation({ operationId: 'b1', documentId: 'doc.md', baseRevision: 1, type: 'upsert', payload: { content: 'REMOTE_V2' }, clientTime: 0 }, { deviceId: OTHER });
+    sourceA.files.set('doc.md', enc.encode('UNIQUE_LOCAL'));
+    const r1 = await engineA.syncNow();
+    expect(r1.conflicts).toHaveLength(1);
+
+    // 其他设备删除（rev3 墓碑）
+    server.applyOperation({ operationId: 'b2', documentId: 'doc.md', baseRevision: 2, type: 'delete', payload: {}, clientTime: 0 }, { deviceId: OTHER });
+
+    // A 再同步：冲突→取回 null→旧实现只报错且永久循环；新实现以墓碑版本为基线
+    const r2 = await engineA.syncNow();
+    expect(r2.errors.some((e) => e.includes('云端已删除'))).toBe(true);
+    expect(dec.decode(sourceA.files.get('doc.md')!)).toBe('UNIQUE_LOCAL'); // 本地稿保留
+
+    // 下一轮：以墓碑版本为基线重推成功（复活），其他设备可同步到
+    const r3 = await engineA.syncNow();
+    expect(r3.pushed).toBe(1);
+    expect(r3.errors).toEqual([]);
+    expect(server.content('doc.md')).toBe('UNIQUE_LOCAL');
+    expect(server.isTombstoned('doc.md')).toBe(false);
+
+    const sourceB = memSource({});
+    const engineB = new WorkspaceSyncEngine(sourceB, serverTransport(server, 'device-b'), 'device-b');
+    await engineB.syncNow();
+    expect(dec.decode(sourceB.files.get('doc.md')!)).toBe('UNIQUE_LOCAL');
+  });
+
+  it('本地删后重建同路径文件：同样经墓碑复活路径成功推送', async () => {
+    const server = new InMemorySyncServer();
+    const source = memSource({ 'x.md': 'v1' });
+    const engine = new WorkspaceSyncEngine(source, serverTransport(server, SELF), SELF);
+    await engine.syncNow();
+    source.files.delete('x.md');
+    await engine.syncNow(); // 推送墓碑 rev2
+    expect(server.isTombstoned('x.md')).toBe(true);
+
+    // 重建同路径 → baseRevision 0 vs 服务器 rev2 → 冲突 → 墓碑分支 → 复活
+    source.files.set('x.md', enc.encode('重建'));
+    const r1 = await engine.syncNow();
+    expect(r1.errors.some((e) => e.includes('云端已删除'))).toBe(true);
+    const r2 = await engine.syncNow();
+    expect(r2.pushed).toBe(1);
+    expect(server.content('x.md')).toBe('重建');
+  });
+
+  it('附件下载哈希不符：不落盘、不推进基线', async () => {
+    const server = new InMemorySyncServer();
+    const { make } = makeAttachmentTransports(server);
+    // 注意必须用非 UTF-8 字节（0x89/0xff），合法 UTF-8 会走文本通道
+    const goodBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0xff, 0x00, 0x0d]);
+    const sourceA = memSource({});
+    sourceA.files.set('assets/a.png', goodBytes);
+    const engineA = new WorkspaceSyncEngine(sourceA, make(SELF), SELF);
+    await engineA.syncNow();
+
+    // B 的下载通道返回损坏字节（模拟代理截断/存储损坏）
+    const tampered = {
+      ...make(OTHER),
+      downloadAttachment: async () => new Uint8Array([9, 9, 9]),
+    };
+    const sourceB = memSource({});
+    const engineB = new WorkspaceSyncEngine(sourceB, tampered, OTHER);
+    const report = await engineB.syncNow();
+    expect(report.errors.some((e) => e.includes('附件校验失败'))).toBe(true);
+    expect(sourceB.files.has('assets/a.png')).toBe(false); // 坏字节未落盘
+
+    // 正常通道仍可拉取
+    const sourceC = memSource({});
+    const engineC = new WorkspaceSyncEngine(sourceC, make('device-c'), 'device-c');
+    await engineC.syncNow();
+    expect(Array.from(sourceC.files.get('assets/a.png')!)).toEqual(Array.from(goodBytes));
+  });
+});
+
+describe('第四轮：待上传稿改名保留文档身份', () => {
+  it('冲突待上传稿被改名：以原身份走 rename+upsert，其他设备正确跟随', async () => {
+    const server = new InMemorySyncServer();
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+    const sourceA = memSource({ 'a.md': 'v1' });
+    const engineA = new WorkspaceSyncEngine(sourceA, serverTransport(server, SELF), SELF);
+    await engineA.syncNow(); // a.md rev1
+
+    const sourceB = memSource({ 'a.md': 'v1' });
+    const engineB = new WorkspaceSyncEngine(sourceB, serverTransport(server, OTHER), OTHER);
+    await engineB.syncNow(); // B 拉到 v1
+
+    // B 上传 v2（rev2）；A 本地改稿后同步 → 推送冲突，进入 localPending 状态
+    sourceB.files.set('a.md', enc.encode('v2'));
+    await engineB.syncNow();
+    sourceA.files.set('a.md', enc.encode('A 的待上传稿'));
+    const r0 = await engineA.syncNow();
+    expect(r0.conflicts).toHaveLength(1);
+
+    // A 把待上传稿改名 a.md → b.md 后同步
+    sourceA.files.delete('a.md');
+    sourceA.files.set('b.md', enc.encode('A 的待上传稿'));
+    const r1 = await engineA.syncNow();
+    expect(r1.renamed).toBe(1);
+    expect(r1.pushed).toBe(1);
+    expect(r1.errors).toEqual([]);
+    // 身份保持：documentId 仍是 a.md，当前路径 b.md，内容是待上传稿
+    expect(server.path('a.md')).toBe('b.md');
+    expect(server.content('a.md')).toBe('A 的待上传稿');
+    expect(server.isTombstoned('a.md')).toBe(false);
+
+    // B 同步：跟随改名并拿到 A 的稿，不产生冲突分叉
+    const r2 = await engineB.syncNow();
+    expect(r2.errors).toEqual([]);
+    expect(sourceB.files.has('a.md')).toBe(false);
+    expect(dec.decode(sourceB.files.get('b.md')!)).toBe('A 的待上传稿');
+  });
+
+  it('无冲突的普通编辑+改名仍走删除+新建（无法与删旧建新区分时的安全语义）', async () => {
+    const server = new InMemorySyncServer();
+    const sourceA = memSource({ 'a.md': 'v1' });
+    const engineA = new WorkspaceSyncEngine(sourceA, serverTransport(server, SELF), SELF);
+    await engineA.syncNow();
+    // 未同步过的修改 + 改名：无法与「删 a 建 b」区分，保持保守语义
+    sourceA.files.delete('a.md');
+    sourceA.files.set('b.md', new TextEncoder().encode('新内容'));
+    const r = await engineA.syncNow();
+    expect(r.deleted).toBe(1);
+    expect(r.pushed).toBe(1);
+    expect(server.isTombstoned('a.md')).toBe(true);
   });
 });

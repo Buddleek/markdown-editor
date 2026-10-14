@@ -346,3 +346,21 @@ button { font-family: inherit; }
 .welcome-screen { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; }
 .welcome-screen img { width: 84px; height: 84px; }
 .loading-screen { height: 100%; display: flex; align-items: center; justify-content: center; color: var(--text-dim); }
+
+/* ===== 冲突差异视图（M4） ===== */
+.conflict-list { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.conflict-item {
+  padding: 4px 12px; border: 1px solid var(--border); border-radius: 999px;
+  background: var(--panel); color: var(--text); font-size: 12.5px; cursor: pointer;
+}
+.conflict-item.active { border-color: var(--accent); background: var(--accent-soft); }
+.diff-view {
+  font-family: var(--mono); font-size: 12.5px; line-height: 1.6;
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--panel-alt); max-height: 340px; overflow: auto; padding: 6px 0;
+}
+.diff-row { display: flex; gap: 8px; padding: 0 10px; white-space: pre-wrap; word-break: break-all; }
+.diff-add { background: rgba(47, 158, 99, 0.18); }
+.diff-del { background: rgba(214, 69, 69, 0.16); }
+.diff-sign { flex: none; width: 1em; user-select: none; opacity: 0.7; }
+.diff-text { flex: 1; min-width: 0; }

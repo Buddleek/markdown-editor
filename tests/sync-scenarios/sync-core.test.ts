@@ -83,16 +83,16 @@ describe('InMemorySyncServer 版本协议（SYNC-02）', () => {
     expect(changes.some((c) => c.deleted)).toBe(true);
   });
 
-  it('重命名冲突：路径占用时第二次提交失败可检测', () => {
+  it('重命名冲突：目标路径被其他文档占用时拒绝（路径唯一约束）', () => {
     const server = new InMemorySyncServer();
     server.applyOperation(op({ documentId: 'd1', payload: { content: 'a' } }));
     server.applyOperation(op({ documentId: 'd2', payload: { content: 'b' } }));
     server.applyOperation(op({ documentId: 'd1', baseRevision: 1, type: 'rename', payload: { toPath: 'x.md' } }));
     const r2 = server.applyOperation(op({ documentId: 'd2', baseRevision: 1, type: 'rename', payload: { toPath: 'x.md' } }));
-    // 第一版协议：不静默合并，返回 applied 但路径已占用 → 客户端依据 listChanges 提示目标路径冲突
-    expect(r2.status).toBe('applied');
-    expect(server.path('d2')).toBe('x.md');
-    // 升级空间：服务器路径唯一约束（M4 SYNC-05 细化）
+    // 路径唯一约束（M4 SYNC-05）：放行会让两台设备拉取时互相覆盖同名文件
+    expect(r2.status).toBe('rejected');
+    expect(r2.reason).toContain('目标路径已被占用');
+    expect(server.path('d2')).toBeUndefined(); // d2 未经改名，documentId 仍是初始路径
   });
 });
 
@@ -122,5 +122,22 @@ describe('OperationQueue 客户端队列', () => {
     queue.markDone(b.operationId, 'failed');
     expect(queue.pending).toHaveLength(1); // failed 可重试；conflict 由上层生成副本后重新入队
     expect(queue.size).toBe(2);
+  });
+});
+
+describe('upsert 路径占用检查（第四轮）', () => {
+  it('其他文档经改名占用的路径不能再被新 upsert 使用（防双文档同路径）', () => {
+    const server = new InMemorySyncServer();
+    server.applyOperation(op({ documentId: 'a.md', payload: { content: 'a' } }));
+    server.applyOperation(op({ documentId: 'b.md', payload: { content: 'b' } }));
+    server.applyOperation(op({ documentId: 'a.md', baseRevision: 1, type: 'rename', payload: { toPath: 'c.md' } }));
+    // a.md 现在占据 c.md；新文档以 c.md 为身份 upsert → 拒绝
+    const r = server.applyOperation(op({ documentId: 'c.md', payload: { content: 'new' } }));
+    expect(r.status).toBe('rejected');
+    expect(r.reason).toContain('目标路径已被占用');
+    // 墓碑文档不占用路径：删除 b.md（rev2）后以墓碑版本为基线重建同身份
+    server.applyOperation(op({ documentId: 'b.md', baseRevision: 1, type: 'delete', payload: {} }));
+    const r2 = server.applyOperation(op({ documentId: 'b.md', baseRevision: 2, payload: { content: 'rebuilt' } }));
+    expect(r2.status).toBe('applied');
   });
 });

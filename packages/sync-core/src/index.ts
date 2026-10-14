@@ -15,13 +15,22 @@ export interface SyncOperation {
   /** 客户端所基于的服务器版本；0 表示新建 */
   baseRevision: number;
   type: OpType;
-  /** upsert: { content, encoding? }；rename: { toPath } */
-  payload: { content?: string; toPath?: string };
+  /** upsert: { content } 或 { attachmentHash }（二选一，附件通道 SYNC-04）；
+   *  rename: { toPath } */
+  payload: { content?: string; toPath?: string; attachmentHash?: string };
   /** 客户端时间仅用于排序展示，绝不用于版本判定 */
   clientTime: number;
 }
 
 export type OpStatus = 'applied' | 'duplicate' | 'conflict' | 'rejected';
+
+/** contents 中标记附件引用文档的前缀（content() 返回该串，字节经附件通道取）。 */
+export const ATTACHMENT_REF_PREFIX = '__attachment__:';
+
+/** 判断 content() 返回值是否为附件引用（是则返回哈希）。 */
+export function parseAttachmentRef(content: string): string | null {
+  return content.startsWith(ATTACHMENT_REF_PREFIX) ? content.slice(ATTACHMENT_REF_PREFIX.length) : null;
+}
 
 export interface OpResult {
   operationId: string;
@@ -49,6 +58,8 @@ export interface ServerChange {
   operationId: string | null;
   type: OpType | 'create';
   content?: string;
+  /** upsert 引用已上传附件（二进制文档，SYNC-04）：字节经附件通道下载 */
+  attachmentHash?: string;
   toPath?: string;
   /** delete 墓碑 */
   deleted: boolean;
@@ -120,21 +131,68 @@ export class InMemorySyncServer {
         this.seen.set(op.operationId, rejected);
         return rejected;
       }
+      // 目标路径已被其他文档占用时拒绝：放行会让两台设备在拉取时互相覆盖
+      const target = op.payload.toPath;
+      const occupied = [...this.revisions.keys()].some(
+        (doc) => doc !== op.documentId && this.currentPathOf(doc) === target,
+      );
+      if (occupied) {
+        const rejected: OpResult = {
+          operationId: op.operationId,
+          status: 'rejected',
+          reason: `目标路径已被占用：${target}`,
+        };
+        this.seen.set(op.operationId, rejected);
+        return rejected;
+      }
       this.paths.set(op.documentId, op.payload.toPath);
       this.bumpRevision(op.documentId);
       return this.commit(op, { toPath: op.payload.toPath }, meta?.deviceId);
     }
 
-    // upsert
-    if (typeof op.payload.content !== 'string') {
-      const rejected: OpResult = { operationId: op.operationId, status: 'rejected', reason: '缺少 content' };
+    // upsert（文本 content 或附件引用二选一）
+    const hasContent = typeof op.payload.content === 'string';
+    const hasAttachment = typeof op.payload.attachmentHash === 'string';
+    if (hasContent === hasAttachment) {
+      const rejected: OpResult = {
+        operationId: op.operationId,
+        status: 'rejected',
+        reason: hasContent ? 'content 与 attachmentHash 只能二选一' : '缺少 content 或 attachmentHash',
+      };
+      this.seen.set(op.operationId, rejected);
+      return rejected;
+    }
+    // 路径占用检查（与 rename 同口径）：另一文档的当前路径等于本 documentId
+    // 时拒绝——放行会让两台设备在拉取时互相覆盖同路径文件，且对端把变更
+    // 当作自己的回声外旧版本而静默丢弃。墓碑文档不占用路径。
+    const upsertOccupied = [...this.revisions.keys()].some(
+      (doc) => doc !== op.documentId && !this.tombstones.has(doc) && this.currentPathOf(doc) === op.documentId,
+    );
+    if (upsertOccupied) {
+      const rejected: OpResult = {
+        operationId: op.operationId,
+        status: 'rejected',
+        reason: `目标路径已被占用：${op.documentId}`,
+      };
       this.seen.set(op.operationId, rejected);
       return rejected;
     }
     this.tombstones.delete(op.documentId);
-    this.contents.set(op.documentId, op.payload.content);
+    if (hasAttachment) {
+      // 二进制文档：服务器不存内容，仅登记附件引用（字节在附件存储中按哈希寻址）
+      const hash = op.payload.attachmentHash!;
+      this.contents.set(op.documentId, `${ATTACHMENT_REF_PREFIX}${hash}`);
+      this.bumpRevision(op.documentId);
+      return this.commit(op, { attachmentHash: hash }, meta?.deviceId);
+    }
+    this.contents.set(op.documentId, op.payload.content!);
     this.bumpRevision(op.documentId);
-    return this.commit(op, { content: op.payload.content }, meta?.deviceId);
+    return this.commit(op, { content: op.payload.content! }, meta?.deviceId);
+  }
+
+  /** 文档当前对外路径（documentId 即初始路径，rename 后以 paths 映射为准）。 */
+  private currentPathOf(documentId: string): string {
+    return this.paths.get(documentId) ?? documentId;
   }
 
   private commit(op: SyncOperation, extra: Partial<ServerChange>, deviceId?: string): OpResult {

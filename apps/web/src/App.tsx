@@ -10,6 +10,8 @@ import { PreviewPane } from './components/PreviewPane.js';
 import { OutlinePanel } from './components/OutlinePanel.js';
 import { StatusBar } from './components/StatusBar.js';
 import { DeleteConfirm, HistoryDialog, PathDialog, SettingsDialog, suggestNewPath } from './components/dialogs.js';
+import { ConflictDialog, type ConflictItem } from './components/ConflictDialog.js';
+import { useAutoSync } from './lib/use-auto-sync.js';
 import { registerServiceWorker, applyUpdateAndReload } from './lib/pwa.js';
 
 type DialogState =
@@ -24,6 +26,12 @@ export function App() {
   const w = useWorkspace();
   const toast = useToast();
   const [dialog, setDialog] = useState<DialogState>({ kind: 'none' });
+  const [conflicts, setConflicts] = useState<ConflictItem[] | null>(null);
+
+  // 自动后台同步（M4）：冲突需要人工处理时打开差异视图
+  useAutoSync({
+    onConflicts: (items) => setConflicts([...items]),
+  });
 
   // PWA 更新提示（草稿已自动保存，刷新安全）
   useEffect(() => {
@@ -156,9 +164,12 @@ export function App() {
           }}
         />
       )}
-      {dialog.kind === 'settings' && <SettingsDialog onClose={() => setDialog({ kind: 'none' })} />}
+      {dialog.kind === 'settings' && (
+        <SettingsDialog onClose={() => setDialog({ kind: 'none' })} onConflicts={(items) => setConflicts([...items])} />
+      )}
       {dialog.kind === 'history' && <HistoryDialog path={dialog.path} onClose={() => setDialog({ kind: 'none' })} />}
       {dialog.kind === 'delete' && <DeleteConfirm path={dialog.path} onCancel={() => setDialog({ kind: 'none' })} />}
+      {conflicts && conflicts.length > 0 && <ConflictDialog conflicts={conflicts} onClose={() => setConflicts(null)} />}
     </div>
   );
 }

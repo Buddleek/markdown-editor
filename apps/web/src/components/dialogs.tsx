@@ -59,7 +59,7 @@ export function PathDialog(props: {
   );
 }
 
-export function SettingsDialog(props: { onClose: () => void }) {
+export function SettingsDialog(props: { onClose: () => void; onConflicts?: (conflicts: Array<{ path: string; conflictPath: string }>) => void }) {
   const w = useWorkspace();
   const toast = useToast();
   const [estimate, setEstimate] = useState<{ usage: number; quota: number } | null>(null);
@@ -68,6 +68,37 @@ export function SettingsDialog(props: { onClose: () => void }) {
   const [serverUrl, setServerUrl] = useState(sync?.serverUrl ?? 'http://127.0.0.1:8787');
   const [deviceName, setDeviceName] = useState(sync?.deviceName ?? '这台设备');
   const [syncBusy, setSyncBusy] = useState(false);
+  /** 工作区里尚未处理的云端冲突副本（「xx (云端-N).md」），供差异视图重新打开 */
+  const [cloudCopies, setCloudCopies] = useState<Array<{ path: string; conflictPath: string }>>([]);
+
+  useEffect(() => {
+    let alive = true;
+    const scan = () =>
+      void w.ws.listFiles().then((files) => {
+        if (!alive) return;
+        const copies: Array<{ path: string; conflictPath: string }> = [];
+        for (const f of files) {
+          const m = /^(.*) \(云端-\d+\)(\.[^.]*)?$/.exec(f.path);
+          // 副本名去掉「 (云端-N)」段即主路径（与 sync-core uniqueConflictPath 互逆）
+          if (m) copies.push({ path: `${m[1]}${m[2] ?? ''}`, conflictPath: f.path });
+        }
+        setCloudCopies(copies);
+      });
+    scan();
+    const timer = window.setInterval(scan, 5000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [w.ws]);
+
+  /** 更新同步设置并持久化（localStorage 订阅者——自动同步定时器——随之感知） */
+  const updateSync = (patch: Partial<SyncSettings>) => {
+    if (!sync) return;
+    const next: SyncSettings = { ...sync, ...patch };
+    saveSyncSettings(next);
+    setSync(next);
+  };
 
   useEffect(() => {
     void getStorageEstimate().then(setEstimate);
@@ -128,7 +159,7 @@ export function SettingsDialog(props: { onClose: () => void }) {
       </p>
       <hr style={{ border: 'none', borderTop: '1px solid var(--border)', margin: '14px 0' }} />
 
-      {/* ===== 同步（M4 客户端 v0：手动触发） ===== */}
+      {/* ===== 同步（M4 客户端：手动 + 可选自动后台） ===== */}
       <div className="form-inline" style={{ borderBottom: 'none' }}>
         <label style={{ fontWeight: 600 }}>跨设备同步</label>
       </div>
@@ -149,9 +180,13 @@ export function SettingsDialog(props: { onClose: () => void }) {
                   const flushed = await w.flushAllOpen();
                   if (!flushed) toast.show('有文档保存失败，本次同步以磁盘内容为准', { kind: 'error' });
                   const report = await runSync(w.ws, sync);
-                  const stamp = { ...sync, lastSyncAt: Date.now() };
-                  saveSyncSettings(stamp);
-                  setSync(stamp);
+                  if (!report) {
+                    toast.show('已有同步在执行中（自动后台同步），请稍候', { kind: 'info' });
+                    return;
+                  }
+                  saveSyncSettings({ ...sync, lastSyncAt: Date.now() });
+                  setSync({ ...sync, lastSyncAt: Date.now() });
+                  await w.reconcileOpenDocs();
                   await w.refreshFiles();
                   const parts = [`推送 ${report.pushed}`, `拉取 ${report.pulled}`];
                   if (report.renamed) parts.push(`改名 ${report.renamed}`);
@@ -159,10 +194,16 @@ export function SettingsDialog(props: { onClose: () => void }) {
                   if (report.conflicts.length) {
                     parts.push(`冲突副本 ${report.conflicts.length} 个（${report.conflicts.map((c) => c.conflictPath).join('、')}）`);
                   }
-                  toast.show(`同步完成：${parts.join('，')}${report.errors.length ? `；另有 ${report.errors.length} 项待处理` : ''}`, {
-                    kind: report.conflicts.length || report.errors.length ? 'info' : 'success',
-                    durationMs: 12000,
-                  });
+                  toast.show(
+                    `同步完成：${parts.join('，')}${report.errors.length ? `；另有 ${report.errors.length} 项待处理` : ''}`,
+                    {
+                      kind: report.conflicts.length || report.errors.length ? 'info' : 'success',
+                      durationMs: 12000,
+                      actions: report.conflicts.length
+                        ? [{ label: '查看差异', run: () => props.onConflicts?.(report.conflicts) }]
+                        : undefined,
+                    },
+                  );
                 } catch (err) {
                   toast.show(`同步失败：${err instanceof Error ? err.message : String(err)}`, { kind: 'error' });
                 } finally {
@@ -181,7 +222,35 @@ export function SettingsDialog(props: { onClose: () => void }) {
             >
               停用同步
             </Button>
+            {cloudCopies.length > 0 && (
+              <Button onClick={() => props.onConflicts?.(cloudCopies)}>
+                处理冲突副本（{cloudCopies.length}）
+              </Button>
+            )}
           </div>
+          <div className="form-inline">
+            <label htmlFor="auto-sync">自动后台同步</label>
+            <input
+              id="auto-sync"
+              type="checkbox"
+              checked={sync.autoSync}
+              onChange={(e) => updateSync({ autoSync: e.target.checked })}
+            />
+          </div>
+          {sync.autoSync && (
+            <div className="form-inline">
+              <label htmlFor="auto-sync-interval">同步间隔（分钟，1–60）</label>
+              <input
+                id="auto-sync-interval"
+                type="number"
+                min={1}
+                max={60}
+                value={sync.autoSyncIntervalMin}
+                style={{ width: 80 }}
+                onChange={(e) => updateSync({ autoSyncIntervalMin: Number(e.target.value) || 5 })}
+              />
+            </div>
+          )}
         </>
       ) : (
         <>
@@ -209,6 +278,8 @@ export function SettingsDialog(props: { onClose: () => void }) {
                     deviceId: registered.deviceId,
                     token: registered.token,
                     lastSyncAt: null,
+                    autoSync: false,
+                    autoSyncIntervalMin: 5,
                   };
                   saveSyncSettings(next);
                   setSync(next);
@@ -226,7 +297,9 @@ export function SettingsDialog(props: { onClose: () => void }) {
         </>
       )}
       <p className="form-hint">
-        同步为手动触发（v0）。双向修改冲突时保留双方：云端版本存为「(云端-N)」副本，本地版本保持原路径，手动合并后再次同步即以新基线推送。
+        可开启自动后台同步，按设定间隔执行（与手动同步互斥，不会并发）；失败自动下轮重试，不打断写作。
+        双向修改冲突时保留双方：云端版本存为「(云端-N)」副本，本地版本保持原路径，可在冲突差异视图中对比取舍，
+        或手动合并后再次同步即以新基线推送。同步完成后，已打开且未编辑的文档会自动跟随同步结果更新。
         设备令牌保存在本机浏览器，属 v0 简化（桌面版将迁移系统凭据库）。
       </p>
 
@@ -253,6 +326,7 @@ export function SettingsDialog(props: { onClose: () => void }) {
 
 export function HistoryDialog(props: { path: string; onClose: () => void }) {
   const w = useWorkspace();
+  const toast = useToast();
   const [revisions, setRevisions] = useState<Awaited<ReturnType<typeof w.ws.listRevisions>>>([]);
   const [previewText, setPreviewText] = useState<string | null>(null);
   const [confirmRestore, setConfirmRestore] = useState<string | null>(null);
@@ -300,12 +374,19 @@ export function HistoryDialog(props: { path: string; onClose: () => void }) {
           onCancel={() => setConfirmRestore(null)}
           onConfirm={async () => {
             const id = confirmRestore;
-            setConfirmRestore(null);
-            if (!id) return;
+            // 恢复前先把未保存内容落盘（R21）：否则「恢复前备份」不含最新编辑，
+            // 且旧会话被丢弃时这些编辑会静默丢失；落盘完成后才读磁盘，
+            // 避免在途的自动保存与恢复写入交错、晚落地者覆盖恢复结果
+            const flushed = await w.saveAndFlush(props.path);
+            if (!flushed) {
+              toast.show('有未保存内容保存失败，已中止恢复；请先处理保存错误', { kind: 'error' });
+              return;
+            }
             await w.ws.restoreRevision(props.path, id);
             const doc = await w.ws.readDocument(props.path);
             w.updateDocMeta(props.path, { expectedMtimeMs: doc.mtimeMs, newline: doc.newline, hadBom: doc.hadBom });
             w.replaceActiveSession(doc.text, doc.mtimeMs);
+            setConfirmRestore(null);
             props.onClose();
           }}
         />
@@ -318,6 +399,7 @@ export function HistoryDialog(props: { path: string; onClose: () => void }) {
  *  绝不触发关闭时保存把未保存内容写回刚删除的原路径。 */
 export function DeleteConfirm(props: { path: string; onCancel: () => void }) {
   const w = useWorkspace();
+  const toast = useToast();
   return (
     <ConfirmDialog
       title="删除文档？"
@@ -330,10 +412,11 @@ export function DeleteConfirm(props: { path: string; onCancel: () => void }) {
         // 丢弃会话且不再有任何写入。保存失败则保留原状并提示。
         const flushed = await w.saveAndFlush(props.path);
         if (!flushed) {
-          await w.refreshFiles();
+          toast.show('保存失败，已取消删除：未保存内容已保留，可重试保存后再删', { kind: 'error' });
           props.onCancel();
           return;
         }
+        // 删除/元数据写入抛错时由 ConfirmDialog 统一提示并保持对话框打开
         await w.ws.deleteToTrash(props.path);
         w.discardTab(props.path);
         await w.refreshFiles();
