@@ -196,6 +196,37 @@ describe('OpfsMetadata（OPFS 私有 KV，注入根句柄测试）', () => {
     expect(Array.from(legacyEntry.bytes)).toEqual([82, 83, 84]);
   });
 
+  it('CR02：两个实例交替写入不同键，互不覆盖（回收站记录不丢）', async () => {
+    const { root } = mockRoot();
+    // 实例 A、B 同时打开同一工作区并各自完成首次加载
+    const metaA = new OpfsMetadata('ws-multi', Promise.resolve(root));
+    const metaB = new OpfsMetadata('ws-multi', Promise.resolve(root));
+    await metaA.get('trash');
+    await metaB.get('trash');
+
+    // A 把文件移入回收站；B 随后只更新最近列表（各自持旧缓存）
+    await metaA.set('trash', [{ id: 't1', path: 'important.md' }]);
+    await metaB.set('recent', ['important.md']);
+
+    // 重开后的新实例必须同时看到两处写入
+    const meta3 = new OpfsMetadata('ws-multi', Promise.resolve(root));
+    expect(await meta3.get('trash')).toEqual([{ id: 't1', path: 'important.md' }]);
+    expect(await meta3.get('recent')).toEqual(['important.md']);
+  });
+
+  it('CR02：实例删除的键在合并写回后保持删除', async () => {
+    const { root } = mockRoot();
+    const metaA = new OpfsMetadata('ws-del', Promise.resolve(root));
+    await metaA.set('trash', ['x']);
+    const metaB = new OpfsMetadata('ws-del', Promise.resolve(root));
+    await metaB.get('trash');
+    await metaA.delete('trash');
+    await metaB.set('recent', ['y']);
+    const meta3 = new OpfsMetadata('ws-del', Promise.resolve(root));
+    expect(await meta3.get('trash')).toBeUndefined();
+    expect(await meta3.get('recent')).toEqual(['y']);
+  });
+
   it('R07：ensureWorkspaceId 为同一目录返回稳定身份（模拟重开）', async () => {
     const { root, tree } = mockRoot();
     const id1 = await ensureWorkspaceId(root);
@@ -203,5 +234,23 @@ describe('OpfsMetadata（OPFS 私有 KV，注入根句柄测试）', () => {
     expect(id1).toBe(id2);
     // 身份写入目录内（.md-editor/workspace-id），随目录走
     expect(tree.children.has('.md-editor')).toBe(true);
+  });
+});
+
+describe('第四轮：同实例并发 flush 串行化', () => {
+  it('交错的 set/delete 不丢键（fire-and-forget 调用场景）', async () => {
+    const { root } = mockRoot();
+    const meta = new OpfsMetadata('ws-concurrent', Promise.resolve(root));
+    await meta.get('trash');
+    // 模拟上层 fire-and-forget：删除入回收站与更新最近列表并发发出
+    const p1 = meta.set('trash', [{ id: 't1', path: 'a.md' }]);
+    const p2 = meta.set('recent', ['a.md']);
+    const p3 = meta.delete('recent');
+    await Promise.all([p1, p2, p3]);
+    const reloaded = new OpfsMetadata('ws-concurrent', Promise.resolve(root));
+    // trash 必须存活：它先于 delete 完成，但旧实现下后完成的 flush
+    // 可能用不含 trash 的旧快照覆盖整份文件
+    expect(await reloaded.get('trash')).toEqual([{ id: 't1', path: 'a.md' }]);
+    expect(await reloaded.get('recent')).toBeUndefined();
   });
 });

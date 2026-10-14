@@ -1,4 +1,5 @@
 import rehypeKatex from 'rehype-katex';
+import rehypeRaw from 'rehype-raw';
 import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
 import rehypeStringify from 'rehype-stringify';
 import remarkGfm from 'remark-gfm';
@@ -47,6 +48,10 @@ const processor = unified()
   .use(remarkGfm)
   .use(remarkMath)
   .use(remarkRehype, { allowDangerousHtml: true })
+  // 原始 HTML 先解析为真实节点、再消毒（与 markdown-compatibility.md 的
+  // 「一律经 rehype-sanitize 允许列表消毒」承诺一致）：无这一步时 sanitize
+  // 会把 raw 节点整体丢弃，<b>x</b> 等合法白名单标签也消失
+  .use(rehypeRaw)
   .use(rehypeSanitize, sanitizeSchema)
   .use(rehypeKatex, {
     // rehype-katex 从不抛错：错误公式自动降级为 .katex-error 提示（计划书 NEXT-02）

@@ -6,6 +6,7 @@ import {
 } from '@md/storage-contracts';
 import { extForMediaType, sha256Hex } from './hash.js';
 import {
+  InvalidPathError,
   WORKSPACE_META_FILE,
   isMarkdownPath,
   joinPath,
@@ -72,17 +73,22 @@ const MAX_TRASH_ENTRIES = 50;
 
 const revKey = (path: string) => `rev:${path}`;
 
-/** Markdown 相对链接（含图片）的保守改写：仅当链接解析后命中改名映射时替换。 */
+/** Markdown 相对链接（含图片）的保守改写：仅当链接解析后命中改名映射时替换。
+ *  CR09：只对路径部分应用映射，?query 与 #fragment 按原样保留。 */
 function rewriteMappedLinks(text: string, docPath: string, mapping: Map<string, string>): string {
   const newDocPath = mapping.get(docPath) ?? docPath;
   return text.replace(/(\]\()([^)\s]+)(\))/g, (match, open: string, url: string, close: string) => {
     if (/^[a-z][a-z0-9+.-]*:/i.test(url) || url.startsWith('#')) return match;
+    const suffixMatch = /[?#]/.exec(url);
+    const pathPart = suffixMatch ? url.slice(0, suffixMatch.index) : url;
+    const suffix = suffixMatch ? url.slice(suffixMatch.index) : '';
+    if (pathPart === '') return match; // 纯锚点/纯查询不属于文件路径
     try {
-      const abs = resolveRelativeLink(docPath, url);
+      const abs = resolveRelativeLink(docPath, pathPart);
       if (!abs || !mapping.has(abs)) return match;
       const newAbs = mapping.get(abs)!;
-      // 从文档的新位置出发生成相对引用；空格按链接语义转义
-      return `${open}${relativeLink(newDocPath, newAbs).replace(/ /g, '%20')}${close}`;
+      // 从文档的新位置出发生成相对引用；空格按链接语义转义，后缀原样带回
+      return `${open}${relativeLink(newDocPath, newAbs).replace(/ /g, '%20')}${suffix}${close}`;
     } catch {
       return match;
     }
@@ -165,26 +171,49 @@ export class WorkspaceService {
     return buildTree((await this.listFiles()).map((f) => f.path));
   }
 
+  /** 存在性判断按大小写不敏感口径（与 uniquePath 一致，防大小写变体覆盖）。 */
   async exists(path: string): Promise<boolean> {
-    const normalized = normalizePath(path);
+    const normalized = normalizePath(path).toLowerCase();
     const stats = await this.storage.list();
-    return stats.some((s) => s.path === normalized || s.path.startsWith(`${normalized}/`));
+    return stats.some((s) => s.path.toLowerCase() === normalized || s.path.toLowerCase().startsWith(`${normalized}/`));
   }
 
   async readDocument(path: string): Promise<OpenDocument> {
-    const bytes = await this.storage.read(normalizePath(path));
-    const decoded = decodeText(bytes);
-    const stats = await this.storage.list();
-    const stat = stats.find((s) => s.path === path);
+    const normalized = normalizePath(path);
+    // CR04：正文与 mtime 必须来自同一快照——分两步读取时，外部写入落在
+    // 两步之间会产出「旧正文 + 新基线」组合，随后的保存会覆盖从未加载过的新稿
+    const snap = this.storage.readWithStat
+      ? await this.storage.readWithStat(normalized)
+      : await this.readWithStatFallback(normalized);
+    const decoded = decodeText(snap.bytes);
     return {
       path,
       text: decoded.text,
       hadBom: decoded.hadBom,
       encodingOk: decoded.encodingOk,
       newline: decoded.newline,
-      mtimeMs: stat?.mtimeMs ?? Date.now(),
-      size: bytes.byteLength,
+      mtimeMs: snap.mtimeMs,
+      size: snap.bytes.byteLength,
     };
+  }
+
+  /** 无 readWithStat 的存储：读取前后核对版本，不一致重试（最多 3 次）。 */
+  private async readWithStatFallback(path: string): Promise<{ bytes: Uint8Array; mtimeMs: number; size: number }> {
+    const statOf = async (): Promise<number | undefined> => {
+      const stats = await this.storage.list();
+      return stats.find((s) => s.path === path)?.mtimeMs;
+    };
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const before = await statOf();
+      const bytes = await this.storage.read(path);
+      const after = await statOf();
+      if (before !== undefined && after !== undefined && before === after) {
+        return { bytes, mtimeMs: after, size: bytes.byteLength };
+      }
+    }
+    const bytes = await this.storage.read(path);
+    const stats = await this.storage.list();
+    return { bytes, mtimeMs: stats.find((s) => s.path === path)?.mtimeMs ?? Date.now(), size: bytes.byteLength };
   }
 
   async writeDocument(
@@ -207,42 +236,81 @@ export class WorkspaceService {
     return { path: normalized, size: result.size, mtimeMs: result.mtimeMs, isMarkdown: isMarkdownPath(normalized) };
   }
 
-  /** 重命名文件；若 from 是目录前缀则移动整个目录（读-写-删）。 */
+  /**
+   * 重命名文件；若 from 是目录前缀则移动整个目录（读-写-删）。
+   * 仅大小写差异的重命名（readme.md → Readme.md）经唯一临时名中转：
+   * 大小写不敏感文件系统上直接写目标会原地覆盖源文件，随后的删除会把文件删没。
+   * 精确大小写的查重不因 caseOnly 跳过——大小写敏感存储（IndexedDB/Linux）
+   * 上 todo.md 与 TODO.md 可并存，跳过会让第二跳静默覆盖同名异体文件。
+   */
   async renamePath(from: string, to: string): Promise<void> {
     const src = normalizePath(from);
     const dst = normalizePath(to);
     if (src === dst) return;
     if (dst.startsWith(`${src}/`)) throw new Error('不能把目录移动到其自身内部');
-    if (await this.exists(dst)) throw new Error(`目标已存在：${dst}`);
+    const caseOnly = src.toLowerCase() === dst.toLowerCase();
+    if (!caseOnly && (await this.exists(dst))) throw new Error(`目标已存在：${dst}`);
 
     const all = await this.listFiles();
+    if (caseOnly && all.some((f) => f.path === dst || f.path.startsWith(`${dst}/`))) {
+      throw new Error(`目标已存在：${dst}`);
+    }
     const isDir = all.some((f) => f.path.startsWith(`${src}/`));
     const targets = isDir
       ? all.filter((f) => f.path === src || f.path.startsWith(`${src}/`)).map((f) => f.path)
       : [src];
+    const finalOf = (p: string) => (p === src ? dst : `${dst}${p.slice(src.length)}`);
 
-    for (const p of targets) {
-      const bytes = await this.storage.read(p);
-      const np = p === src ? dst : `${dst}${p.slice(src.length)}`;
-      await this.storage.write(np, bytes);
+    const move = async (fromPath: string, toPath: string): Promise<void> => {
+      const bytes = await this.storage.read(fromPath);
+      await this.storage.write(toPath, bytes);
+    };
+
+    if (caseOnly) {
+      // 逐文件两跳（源 → 唯一临时名 → 最终名）：单文件失败时把仍处于临时名的
+      // 文件搬回原名，已到最终名的文件内容与位置都正确、保持不动。重试时
+      // targets 依磁盘现状重算，可从部分完成状态收敛（与整批两跳不同，
+      // 后者第二跳失败会让全部文件滞留临时名且无法重试）。
+      const taken = new Set(all.map((f) => f.path));
+      for (const p of targets) {
+        const tmp = uniquePath(taken, `${finalOf(p)}.renaming-tmp`);
+        taken.add(tmp);
+        try {
+          await move(p, tmp);
+          await this.storage.remove(p);
+          await move(tmp, finalOf(p));
+          await this.storage.remove(tmp);
+        } catch (err) {
+          try {
+            await move(tmp, p);
+            await this.storage.remove(tmp);
+          } catch {
+            // 回滚尽力而为：抛出原始错误（磁盘可能留有 .renaming-tmp 残骸）
+          }
+          throw err;
+        }
+      }
+    } else {
+      for (const p of targets) await move(p, finalOf(p));
     }
     for (const p of [...targets].sort((a, b) => b.length - a.length)) {
-      await this.storage.remove(p);
+      if (!caseOnly) await this.storage.remove(p);
       const revs = await this.metadata.get<Revision[]>(revKey(p));
       if (revs) {
         await this.metadata.delete(revKey(p));
-        const np = p === src ? dst : `${dst}${p.slice(src.length)}`;
+        const np = finalOf(p);
         await this.metadata.set(revKey(np), revs.map((r) => ({ ...r, path: np })));
       }
     }
     await this.rewriteRecents((p) => (p === src ? dst : p.startsWith(`${src}/`) ? `${dst}${p.slice(src.length)}` : p));
   }
 
-  /** 删除 → 移入回收站（可恢复，计划书 2.1“删除有回收/恢复入口”）。 */
+  /** 删除 → 移入回收站（可恢复，计划书 2.1“删除有回收/恢复入口”）。
+   *  先持久化回收站条目、再删源文件：元数据写入失败（配额/权限）时源文件
+   *  仍在，删除可重试——「先删后记」的顺序会让文件在失败时真正丢失。 */
   async deleteToTrash(path: string): Promise<TrashEntry> {
     const normalized = normalizePath(path);
     const bytes = await this.storage.read(normalized);
-    await this.storage.remove(normalized);
     const entry: TrashEntry = {
       id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
       path: normalized,
@@ -252,6 +320,7 @@ export class WorkspaceService {
     const trash = [...(await this.listTrash())];
     trash.unshift(entry);
     await this.metadata.set('trash', trash.slice(0, MAX_TRASH_ENTRIES));
+    await this.storage.remove(normalized);
     await this.rewriteRecents((p) => (p === normalized ? '' : p));
     return entry;
   }
@@ -397,6 +466,10 @@ export class WorkspaceService {
     const mapping = new Map<string, string>();
     for (const entry of entries) {
       const source = normalizePath(entry.path);
+      // 底层防线（CR08）：即使调用方过滤遗漏，也绝不写入应用私有目录
+      if (source === '' || source.split('/')[0] === '.md-editor') {
+        throw new InvalidPathError(entry.path);
+      }
       const target = uniquePath(existing, source);
       mapping.set(source, target);
       existing.add(target);
@@ -407,9 +480,13 @@ export class WorkspaceService {
       const target = mapping.get(source)!;
       let bytes = entry.bytes;
       if (isMarkdownPath(source)) {
-        const updated = rewriteMappedLinks(decodeText(bytes).text, source, mapping);
-        if (updated !== decodeText(bytes).text) {
-          bytes = encodeText(updated, {});
+        const decoded = decodeText(bytes);
+        if (decoded.encodingOk) {
+          const updated = rewriteMappedLinks(decoded.text, source, mapping);
+          if (updated !== decoded.text) {
+            // 按原文的 BOM/换行风格回写；非 UTF-8 条目跳过改写（有损重编码会损毁内容）
+            bytes = encodeText(updated, { bom: decoded.hadBom, newline: decoded.newline });
+          }
         }
       }
       await this.storage.write(target, bytes);

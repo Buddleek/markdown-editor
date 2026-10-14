@@ -1,4 +1,5 @@
 import { unzipSync } from 'fflate';
+import { normalizePath } from './paths.js';
 import { WorkspaceService } from './service.js';
 
 /**
@@ -26,11 +27,14 @@ export async function importWorkspacePackage(
   const payload: Array<{ path: string; bytes: Uint8Array }> = [];
   for (const [path, bytes] of Object.entries(entries)) {
     if (path.endsWith('/')) continue; // zip 目录条目
-    if (path.startsWith('.md-editor/') || path.startsWith('.md-editor')) {
-      skipped.push(path);
+    // CR08：先归一化再判私有路径——原始首段过滤会被 `./.md-editor/...`
+    // 之类的等价表示绕过。穿越/绝对路径在此抛 InvalidPathError（整体拒绝）
+    const normalized = normalizePath(path);
+    if (normalized === '' || normalized.split('/')[0] === '.md-editor') {
+      skipped.push(normalized); // 记录归一化后的目标位置（即被拦截的写入点）
       continue;
     }
-    payload.push({ path, bytes });
+    payload.push({ path: normalized, bytes });
   }
   imported.push(...(await ws.importEntries(payload)));
   return { imported, skipped };

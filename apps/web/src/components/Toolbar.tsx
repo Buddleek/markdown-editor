@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { Command, EditorView } from '@codemirror/view';
-import { Button, useTheme } from '@md/ui';
+import { Button, useTheme, useToast } from '@md/ui';
 import { useWorkspace, type ViewMode } from '../state/workspace.js';
 import {
   heading1,
@@ -27,6 +27,7 @@ const MODES: Array<{ id: ViewMode; label: string }> = [
 export function Toolbar({ onSettings, onHistory }: { onSettings: () => void; onHistory: () => void }) {
   const w = useWorkspace();
   const { resolved, setMode } = useTheme();
+  const toast = useToast();
   const [exportOpen, setExportOpen] = useState(false);
 
   const run = (cmd: Command) => () => {
@@ -35,6 +36,26 @@ export function Toolbar({ onSettings, onHistory }: { onSettings: () => void; onH
   };
 
   const disabled = w.activeDoc === null || w.viewMode === 'preview';
+
+  // CR12：导出前先冲刷未保存内容——自动保存去抖窗口内导出会拿到旧稿；
+  // 保存失败时明确取消，绝不把旧数据当成最新备份导出
+  const exportActiveDoc = async (path: string, action: () => Promise<void>) => {
+    const flushed = await w.saveAndFlush(path);
+    if (!flushed) {
+      toast.show('有未保存内容且保存失败，已取消导出：请先处理保存错误', { kind: 'error' });
+      return;
+    }
+    await action();
+  };
+
+  const exportAllDocs = async (action: () => Promise<void>) => {
+    const flushed = await w.flushAllOpen();
+    if (!flushed) {
+      toast.show('有打开的文档保存失败，已取消导出工作区：请先处理保存错误', { kind: 'error' });
+      return;
+    }
+    await action();
+  };
 
   return (
     <div className="toolbar" role="toolbar" aria-label="格式与视图工具栏">
@@ -83,16 +104,16 @@ export function Toolbar({ onSettings, onHistory }: { onSettings: () => void; onH
           >
             <button type="button" className="tool-btn" style={{ display: 'block', width: '100%', textAlign: 'left' }}
               disabled={!w.activePath}
-              onClick={async () => { setExportOpen(false); if (w.activePath) await exportDocMarkdown(w.ws, w.activePath); }}>
+              onClick={async () => { setExportOpen(false); if (w.activePath) await exportActiveDoc(w.activePath, () => exportDocMarkdown(w.ws, w.activePath!)); }}>
               当前文档（Markdown）
             </button>
             <button type="button" className="tool-btn" style={{ display: 'block', width: '100%', textAlign: 'left' }}
               disabled={!w.activePath}
-              onClick={async () => { setExportOpen(false); if (w.activePath) await exportDocHtml(w.ws, w.activePath); }}>
+              onClick={async () => { setExportOpen(false); if (w.activePath) await exportActiveDoc(w.activePath, () => exportDocHtml(w.ws, w.activePath!)); }}>
               当前文档（HTML）
             </button>
             <button type="button" className="tool-btn" style={{ display: 'block', width: '100%', textAlign: 'left' }}
-              onClick={async () => { setExportOpen(false); await exportWorkspaceZip(w.ws); }}>
+              onClick={async () => { setExportOpen(false); await exportAllDocs(() => exportWorkspaceZip(w.ws)); }}>
               整个工作区（ZIP，含附件）
             </button>
           </div>

@@ -3,42 +3,8 @@ import { renderMarkdown } from '@md/markdown-renderer';
 import { isMarkdownPath, resolveRelativeLink } from '@md/workspace-core';
 import { useTheme, useToast } from '@md/ui';
 import { useWorkspace } from '../state/workspace.js';
+import { attachRemoteImagePlaceholder, neutralizeRemoteImages } from '../lib/remote-images.js';
 import { toBlobPart } from '../lib/export.js';
-
-/**
- * R04：远程图片在 HTML 进入活动 DOM **之前**中和——浏览器对带 src 的 <img>
- * 一入 DOM 即可能发起请求，事后替换无法撤回已发出的访问。
- * 字符串级将 src 改写为 data-md-src，渲染出的 <img> 无任何可请求地址；
- * 用户点击「本次加载」后才通过脚本设置 src 发起请求。
- */
-function neutralizeRemoteImages(html: string): string {
-  return html.replace(/<img\b[^>]*>/gi, (tag) =>
-    tag.replace(/\ssrc=(["'])((?:https?:)?\/\/[^"']*)\1/i, (_m, quote: string, url: string) => ` data-md-src=${quote}${url}${quote}`),
-  );
-}
-
-/** 远程图片占位符（R04）：img 无 src 挂载；点击「本次加载」后才设置 src。 */
-function attachRemoteImagePlaceholder(img: HTMLImageElement): void {
-  const src = img.getAttribute('data-md-src');
-  if (!src) return;
-  img.removeAttribute('data-md-src');
-  img.setAttribute('data-md-pending', src);
-  const placeholder = document.createElement('span');
-  placeholder.className = 'img-blocked';
-  const label = document.createElement('span');
-  label.textContent = '网络图片已拦截';
-  const btn = document.createElement('button');
-  btn.type = 'button';
-  btn.textContent = '本次加载';
-  btn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    e.preventDefault();
-    img.src = src;
-    placeholder.replaceWith(img);
-  });
-  placeholder.append(label, btn);
-  img.replaceWith(placeholder);
-}
 
 export function PreviewPane() {
   const w = useWorkspace();
@@ -83,9 +49,15 @@ export function PreviewPane() {
       }
     });
 
-    root.querySelectorAll('h1, h2, h3, h4, h5, h6').forEach((h, i) => {
+    // 标题编号与 buildOutline 同口径（R15）：只给「不在引用/列表容器内、
+    // 非空文本」的流内 h1–h6 按文档顺序编号——setext 标题、容器内标题
+    // 不在大纲里，若一起编号会让大纲点击滚到错误标题
+    let outlineIndex = 0;
+    root.querySelectorAll('h1, h2, h3, h4, h5, h6').forEach((h) => {
+      if (h.closest('blockquote, li')) return;
+      if (!h.textContent?.trim()) return;
       h.classList.add('preview-anchor');
-      h.setAttribute('data-outline-index', String(i));
+      h.setAttribute('data-outline-index', String(outlineIndex++));
     });
 
     void (async () => {
@@ -100,7 +72,13 @@ export function PreviewPane() {
         const src = img.getAttribute('src') ?? '';
         if (!src) continue;
         if (/^(data|blob):/i.test(src)) continue;
-        const target = resolveRelativeLink(w.activePath!, src);
+        let target: string | null = null;
+        try {
+          target = resolveRelativeLink(w.activePath!, src);
+        } catch {
+          // 逃逸工作区的相对路径（如 ../../x.png）：按附件缺失呈现。
+          // 不捕获会让异常中断整个图片后处理链并触发全局错误条
+        }
         if (!target) continue;
         try {
           const bytes = await w.ws.readAsset(target);
@@ -203,7 +181,14 @@ export function PreviewPane() {
     const anchor = (e.target as HTMLElement).closest('a');
     if (!anchor || !w.activePath) return;
     const href = anchor.getAttribute('href') ?? '';
-    const target = resolveRelativeLink(w.activePath, href);
+    let target: string | null = null;
+    try {
+      target = resolveRelativeLink(w.activePath, href);
+    } catch {
+      e.preventDefault();
+      void toast.show(`非法的相对链接（试图逃出工作区）：${href}`, { kind: 'error' });
+      return;
+    }
     if (target === null) return; // 外部链接交给默认行为（新窗口）
     e.preventDefault();
     if (isMarkdownPath(target)) {

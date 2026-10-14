@@ -53,8 +53,17 @@ export class FileSystemAccessStorage implements StorageProvider {
   private static readonly MAX_ENTRIES = 5000;
   private static readonly SKIP_DIRS = new Set(['.git', 'node_modules']);
 
+  /** 最近一次 list() 是否因条目超限被截断（P2-8）。截断的列表用于同步
+   *  会把「未列出的文件」误判为已删除并推送墓碑——同步前必须检查。 */
+  private lastListTruncated = false;
+
   constructor(private readonly root: DirectoryHandle) {
     this.displayName = `本地目录：${root.name}`;
+  }
+
+  /** 列表是否不完整（同步类操作应拒绝执行而非当作全量）。 */
+  isListTruncated(): boolean {
+    return this.lastListTruncated;
   }
 
   async init(): Promise<void> {
@@ -78,7 +87,10 @@ export class FileSystemAccessStorage implements StorageProvider {
     budget: { left: number },
   ): Promise<void> {
     for await (const entry of dir.values()) {
-      if (budget.left <= 0) return;
+      if (budget.left <= 0) {
+        this.lastListTruncated = true;
+        return;
+      }
       budget.left -= 1;
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (entry.kind === 'directory') {
@@ -94,6 +106,7 @@ export class FileSystemAccessStorage implements StorageProvider {
   }
 
   async list(): Promise<StatInfo[]> {
+    this.lastListTruncated = false;
     const out: StatInfo[] = [];
     await this.walk(this.root, '', out, { left: FileSystemAccessStorage.MAX_ENTRIES });
     return out;
@@ -104,6 +117,14 @@ export class FileSystemAccessStorage implements StorageProvider {
     const name = path.slice(path.lastIndexOf('/') + 1);
     const file = await (await dir.getFileHandle(name)).getFile();
     return new Uint8Array(await file.arrayBuffer());
+  }
+
+  /** CR04：File 对象是一次内容 + mtime 的同一快照。 */
+  async readWithStat(path: string): Promise<{ bytes: Uint8Array; mtimeMs: number; size: number }> {
+    const dir = await this.dir(path.slice(0, Math.max(0, path.lastIndexOf('/'))));
+    const name = path.slice(path.lastIndexOf('/') + 1);
+    const file = await (await dir.getFileHandle(name)).getFile();
+    return { bytes: new Uint8Array(await file.arrayBuffer()), mtimeMs: file.lastModified, size: file.size };
   }
 
   async write(
@@ -161,6 +182,10 @@ export class FileSystemAccessStorage implements StorageProvider {
 export class OpfsMetadata implements MetadataStore {
   private cache = new Map<string, unknown>();
   private loaded = false;
+  /** 本次会话改过的键（CR02）：写回时只覆盖这些键，其余保留磁盘最新值 */
+  private dirty = new Map<string, unknown>();
+  /** 本次会话删除过的键 */
+  private removed = new Set<string>();
   private readonly opfsRoot: Promise<FileSystemDirectoryHandle> | null;
   private readonly workspaceId: string;
 
@@ -195,13 +220,38 @@ export class OpfsMetadata implements MetadataStore {
     this.loaded = true;
   }
 
+  /**
+   * CR02：写回前重读磁盘最新内容，只覆盖本实例改过的键。
+   * 同一工作区的另一个实例（另一标签页/进程）在本次会话期间的写入
+   * 不会被本实例的旧缓存整体抹掉。残余的并发窗口由键级 LWW 承担。
+   * 同实例的并发 flush（上层多处 fire-and-forget 调用 set）经链式串行化，
+   * 否则后完成者会用旧快照覆盖先完成者刚写入的键。
+   */
+  private flushChain: Promise<void> = Promise.resolve();
+
   private async flush(): Promise<void> {
     await this.ensure();
-    const encoded: Record<string, unknown> = {};
-    for (const [k, v] of this.cache) encoded[k] = encodeMetaValue(v);
+    const run = this.flushChain.catch(() => undefined).then(() => this.doFlush());
+    this.flushChain = run;
+    await run;
+  }
+
+  private async doFlush(): Promise<void> {
+    const merged: Record<string, unknown> = {};
+    try {
+      const file = await (await this.fileHandle()).getFile();
+      const parsed = JSON.parse(await file.text()) as unknown;
+      if (parsed && typeof parsed === 'object') Object.assign(merged, parsed as Record<string, unknown>);
+    } catch {
+      // 无文件或损坏：从空开始
+    }
+    for (const [k, v] of this.dirty) merged[k] = encodeMetaValue(v);
+    for (const k of this.removed) delete merged[k];
     const writable = await (await this.fileHandle()).createWritable();
-    await writable.write(new TextEncoder().encode(JSON.stringify(encoded)) as BufferSource);
+    await writable.write(new TextEncoder().encode(JSON.stringify(merged)) as BufferSource);
     await writable.close();
+    this.dirty.clear();
+    this.removed.clear();
   }
 
   async get<T = unknown>(key: string): Promise<T | undefined> {
@@ -212,12 +262,16 @@ export class OpfsMetadata implements MetadataStore {
   async set(key: string, value: unknown): Promise<void> {
     await this.ensure();
     this.cache.set(key, value);
+    this.dirty.set(key, value);
+    this.removed.delete(key);
     await this.flush();
   }
 
   async delete(key: string): Promise<void> {
     await this.ensure();
     this.cache.delete(key);
+    this.dirty.delete(key);
+    this.removed.add(key);
     await this.flush();
   }
 

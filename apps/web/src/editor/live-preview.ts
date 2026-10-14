@@ -1,6 +1,7 @@
 import { syntaxTree } from '@codemirror/language';
 import { EditorState, StateField, type Extension, type Range } from '@codemirror/state';
 import { Decoration, DecorationSet, EditorView, WidgetType } from '@codemirror/view';
+import { attachPendingImagePlaceholders, neutralizeRemoteImages } from '../lib/remote-images.js';
 
 /**
  * 实时渲染（Typora 风格的"有限即时预览"，计划书 2.3 / NEXT-01）。
@@ -71,15 +72,21 @@ class TableWidget extends WidgetType {
   override toDOM() {
     const wrap = document.createElement('div');
     wrap.className = 'cm-md-table';
+    // CR06：成品 HTML 进 DOM 前统一执行远程图片中和 + 授权占位
+    //（缓存命中与首次渲染同一路径），与预览面板策略一致
+    const apply = (html: string) => {
+      wrap.innerHTML = neutralizeRemoteImages(html);
+      attachPendingImagePlaceholders(wrap);
+    };
     const cached = tableHtmlCache.get(this.source);
     if (cached) {
-      wrap.innerHTML = cached; // 来自消毒管线的输出（@md/markdown-renderer）
+      apply(cached); // 来自消毒管线的输出（@md/markdown-renderer）
     } else {
       wrap.textContent = '表格';
       void this.render(this.source).then((html) => {
         if (tableHtmlCache.size > 50) tableHtmlCache.clear();
         tableHtmlCache.set(this.source, html);
-        wrap.innerHTML = html;
+        apply(html);
       });
     }
     return wrap;
@@ -161,6 +168,12 @@ class TaskWidget extends WidgetType {
     box.checked = this.checked;
     box.setAttribute('aria-label', this.checked ? '已完成任务' : '未完成任务');
     box.addEventListener('change', () => {
+      // 只读文档（非 UTF-8）拒绝程序化修改：dispatch 会绕过 readOnly 的
+      // 键入拦截，改回去防止 1 秒后自动保存把原文件写坏
+      if (view.state.readOnly) {
+        box.checked = this.checked;
+        return;
+      }
       view.dispatch({
         changes: {
           from: this.from,

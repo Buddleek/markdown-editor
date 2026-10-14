@@ -20,6 +20,19 @@ describe('markdown-renderer 安全管线', () => {
     expect(html).toContain('world');
   });
 
+  it('白名单内的原始 HTML 正常渲染（消毒而非丢弃）', async () => {
+    const html = await renderMarkdown('这是 <b>粗体</b> 与 <em>强调</em> 与 <kbd>Ctrl</kbd>');
+    expect(html).toContain('<b>粗体</b>');
+    expect(html).toContain('<em>强调</em>');
+    expect(html).toContain('<kbd>Ctrl</kbd>');
+  });
+
+  it('原始 HTML 里的危险内容仍被剥除（含 data 协议图片）', async () => {
+    const html = await renderMarkdown('<a href="javascript:alert(1)">x</a><img src="data:text/html;base64,xx">');
+    expect(html).not.toMatch(/href="(javascript|data):/i);
+    expect(html).not.toMatch(/src="data:text\/html/i);
+  });
+
   it('移除 javascript:/data: 协议链接', async () => {
     const html = await renderMarkdown('[a](javascript:alert(1)) [b](data:text/html,x)');
     expect(html).not.toMatch(/href="(javascript|data):/i);

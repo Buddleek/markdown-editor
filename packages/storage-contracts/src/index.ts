@@ -30,6 +30,13 @@ export interface WriteResult {
   size: number;
 }
 
+/** 同一快照中的内容与版本（CR04）：readDocument 依赖二者的原子性。 */
+export interface ReadResult {
+  bytes: Uint8Array;
+  mtimeMs: number;
+  size: number;
+}
+
 export type StorageEventType = 'created' | 'modified' | 'removed' | 'renamed';
 
 export interface StorageEvent {
@@ -56,6 +63,12 @@ export interface StorageProvider {
   init(): Promise<void>;
   list(dir?: string): Promise<StatInfo[]>;
   read(path: string): Promise<Uint8Array>;
+  /**
+   * 内容与版本来自同一次调用（CR04）。未实现时上层以「读前后校验版本并重试」
+   * 兜底；实现方保证返回的 bytes 与 mtimeMs 属同一次观察（如 FSA 的 File 对象、
+   * IDB 的单条记录）。
+   */
+  readWithStat?(path: string): Promise<ReadResult>;
   write(path: string, bytes: Uint8Array, opts?: WriteOptions): Promise<WriteResult>;
   rename(from: string, to: string): Promise<void>;
   remove(path: string, opts?: { recursive?: boolean }): Promise<void>;

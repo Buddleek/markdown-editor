@@ -2,6 +2,7 @@ import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import {
   ExternalChangeError,
   type MetadataStore,
+  type ReadResult,
   type StatInfo,
   type StorageProvider,
   type WorkspaceBootstrap,
@@ -100,39 +101,55 @@ export class IndexedDbStorage implements StorageProvider {
     return row.bytes;
   }
 
+  /** CR04：单条记录即同一快照（bytes 与 mtimeMs 原子可得）。 */
+  async readWithStat(path: string): Promise<ReadResult> {
+    const row = await (await this.db()).get('files', path);
+    if (!row) throw new Error(`文件不存在：${path}`);
+    return { bytes: row.bytes, mtimeMs: row.mtimeMs, size: row.size };
+  }
+
   async write(
     path: string,
     bytes: Uint8Array,
     opts?: { expectedMtimeMs?: number },
   ): Promise<{ mtimeMs: number; size: number }> {
     const db = await this.db();
-    const prev = await db.get('files', path);
+    const mtimeMs = Date.now();
+    // 校验与写入同一事务：分事务时两个标签页可双双通过 mtime 校验互相覆盖
+    const tx = db.transaction('files', 'readwrite');
+    const prev = await tx.store.get(path);
     if (prev && opts?.expectedMtimeMs !== undefined && prev.mtimeMs !== opts.expectedMtimeMs) {
       throw new ExternalChangeError(path);
     }
-    const mtimeMs = Date.now();
-    await db.put('files', { path, bytes, mtimeMs, size: bytes.byteLength });
+    await tx.store.put({ path, bytes, mtimeMs, size: bytes.byteLength });
+    await tx.done;
     return { mtimeMs, size: bytes.byteLength };
   }
 
   async rename(from: string, to: string): Promise<void> {
     const db = await this.db();
-    const row = await db.get('files', from);
+    // 单事务内完成「读-删-写」：中途崩溃不会丢文件
+    const tx = db.transaction('files', 'readwrite');
+    const row = await tx.store.get(from);
     if (!row) throw new Error(`文件不存在：${from}`);
-    if (await db.get('files', to)) throw new Error(`目标已存在：${to}`);
-    await db.delete('files', from);
-    await db.put('files', { ...row, path: to });
+    if (await tx.store.get(to)) throw new Error(`目标已存在：${to}`);
+    await tx.store.delete(from);
+    await tx.store.put({ ...row, path: to });
+    await tx.done;
   }
 
   async remove(path: string, opts?: { recursive?: boolean }): Promise<void> {
     const db = await this.db();
-    if (await db.get('files', path)) {
-      await db.delete('files', path);
+    const tx = db.transaction('files', 'readwrite');
+    if (await tx.store.get(path)) {
+      await tx.store.delete(path);
+      await tx.done;
       return;
     }
     if (!opts?.recursive) throw new Error(`文件不存在：${path}`);
-    const keys = (await db.getAllKeys('files')).filter((k) => k.startsWith(`${path}/`));
-    for (const k of keys) await db.delete('files', k);
+    const keys = (await tx.store.getAllKeys()).filter((k) => k.startsWith(`${path}/`));
+    for (const k of keys) await tx.store.delete(k);
+    await tx.done;
   }
 }
 

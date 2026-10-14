@@ -110,16 +110,21 @@ export function relativeLink(fromDocPath: string, toPath: string): string {
   return joined === '' ? basename(toPath) : joined;
 }
 
-/** 依据扩展名生成去重路径："报告.md" 已存在 → "报告 (1).md"。 */
+/**
+ * 依据扩展名生成去重路径："报告.md" 已存在 → "报告 (1).md"。
+ * 比较按大小写不敏感口径：NTFS/APFS 等文件系统上写入 "Todo.md" 会原地覆盖
+ * 已有的 "todo.md"，字符串精确比较拦不住这类静默覆盖；代价是大小写敏感
+ * 存储（IndexedDB）上放弃大小写变体命名，换取跨端行为一致。
+ */
 export function uniquePath(existing: Iterable<string>, desired: string): string {
-  const taken = new Set(existing);
-  if (!taken.has(desired)) return desired;
+  const taken = new Set([...existing].map((p) => p.toLowerCase()));
+  if (!taken.has(desired.toLowerCase())) return desired;
   const ext = extname(desired);
   const stem = ext ? basename(desired).slice(0, -(ext.length + 1)) : basename(desired);
   const dir = dirname(desired);
   for (let i = 1; ; i++) {
     const name = ext ? `${stem} (${i}).${ext}` : `${stem} (${i})`;
     const candidate = dir ? `${dir}/${name}` : name;
-    if (!taken.has(candidate)) return candidate;
+    if (!taken.has(candidate.toLowerCase())) return candidate;
   }
 }

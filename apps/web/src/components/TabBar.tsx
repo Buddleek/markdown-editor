@@ -23,12 +23,14 @@ export function TabBar() {
 function Tab({ path }: { path: string }) {
   const w = useWorkspace();
   const doc = w.activePath === path ? w.activeDoc : null;
-  // 仅活动标签订阅保存状态；非活动标签只在 dirty 时显示标记
+  // 每个标签订阅自己会话的保存状态：非活动标签按真实状态显示脏标记，
+  // 未打开的路径（理论上不会出现）按 clean 处理而不是恒显未保存
+  const session = doc ? doc.session : w.getSession(path);
   const snapshot = useSyncExternalStore(
-    doc ? doc.session.subscribe : noopSubscribe,
-    doc ? doc.session.getSnapshot : () => null,
+    session ? session.subscribe : noopSubscribe,
+    session ? session.getSnapshot : () => null,
   );
-  const dirty = doc ? snapshot?.state !== 'clean' : true;
+  const dirty = session ? snapshot?.state !== 'clean' : false;
 
   return (
     <div className={`tab${w.activePath === path ? ' active' : ''}`} role="tab" aria-selected={w.activePath === path}>

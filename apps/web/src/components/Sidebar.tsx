@@ -176,14 +176,20 @@ function SearchTab() {
       return;
     }
     setSearching(true);
+    let stale = false;
     const t = setTimeout(async () => {
       try {
-        setResults(await searcher.search(q));
+        const found = await searcher.search(q);
+        // 慢搜索晚于新搜索返回时不得覆盖新结果
+        if (!stale) setResults(found);
       } finally {
-        setSearching(false);
+        if (!stale) setSearching(false);
       }
     }, 250);
-    return () => clearTimeout(t);
+    return () => {
+      stale = true;
+      clearTimeout(t);
+    };
   }, [query, searcher]);
 
   return (

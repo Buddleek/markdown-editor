@@ -24,8 +24,9 @@ export function EditorPane() {
   const path = w.activePath!;
   const doc = w.activeDoc!;
   const hostRef = useRef<HTMLDivElement>(null);
-  const themeComp = useRef(new Compartment());
-  const liveComp = useRef(new Compartment());
+  // CR10：Compartment 由挂载效果按缓存身份确定（恢复缓存状态时沿用旧实例）
+  const themeCompRef = useRef<Compartment | null>(null);
+  const liveCompRef = useRef<Compartment | null>(null);
   const assetUrls = useRef(new Map<string, string>());
 
   // 实时渲染的资产解析：文档相对路径优先，根相对兜底；URL 缓存去重
@@ -68,6 +69,8 @@ export function EditorPane() {
     const session = doc.session;
 
     const insertAssets = async (files: FileList | File[], view: EditorView): Promise<boolean> => {
+      // 只读文档（非 UTF-8）不允许程序化插入，防止自动保存写坏原文件
+      if (view.state.readOnly) return false;
       const items = Array.from(files);
       const images = items.filter((f) => f.type.startsWith('image/'));
       const docs = items.filter((f) => /\.(md|markdown|txt)$/i.test(f.name) && !f.type.startsWith('image/'));
@@ -115,60 +118,70 @@ export function EditorPane() {
       keymap.of([indentWithTab]),
       markdown({ base: markdownLanguage, codeLanguages: languages }),
       EditorView.lineWrapping,
-      themeComp.current.of(resolved === 'dark' ? oneDark : []),
-      liveComp.current.of(w.viewMode === 'live' ? createLivePreview(liveConfig) : []),
-      EditorView.updateListener.of((update) => {
-        if (update.docChanged) {
-          const text = update.state.doc.toString();
-          const sel = selectionOf(update.state);
-          session.applyEdit(text, { anchor: sel.anchor, head: sel.head });
-          doc.autosave.schedule({ path, text, version: session.version });
-        }
-        if (update.selectionSet || update.docChanged) {
-          const head = update.state.selection.main.head;
-          const line = update.state.doc.lineAt(head);
-          w.setSelection({ line: line.number - 1, col: head - line.from });
-        }
-      }),
-      EditorView.domEventHandlers({
-        paste: (event, view) => {
-          const files = event.clipboardData?.files;
-          if (files && files.length > 0) {
-            event.preventDefault();
-            void insertAssets(files, view);
-            return true;
-          }
-          return false;
-        },
-        drop: (event, view) => {
-          const files = event.dataTransfer?.files;
-          if (files && files.length > 0) {
-            event.preventDefault();
-            void insertAssets(files, view);
-            return true;
-          }
-          return false;
-        },
-      }),
-      EditorView.contentAttributes.of({ 'aria-label': 'Markdown 源码编辑区' }),
-      // 非支持编码 → 只读（计划书 4.4）
-      EditorState.readOnly.of(!doc.encodingOk),
-      EditorView.editable.of(doc.encodingOk),
     ];
 
     // R01：缓存的编辑器状态必须与会话身份匹配，否则重开后的新会话会复用
-    // 绑定旧会话/已销毁保存队列的监听器，导致编辑不落盘却显示已保存
+    // 绑定旧会话/已销毁保存队列的监听器，导致编辑不落盘却显示已保存。
+    // CR10：命中缓存时连 Compartment 一起恢复（状态内嵌旧实例的字段）
     const cached = w.editorStates.get(path);
-    const state =
-      cached && cached.session === session
-        ? (cached.state as EditorState)
-        : EditorState.create({ doc: session.text, extensions });
+    const cacheHit = cached !== undefined && cached.session === session;
+    const themeComp = cacheHit ? cached.themeComp : new Compartment();
+    const liveComp = cacheHit ? cached.liveComp : new Compartment();
+    themeCompRef.current = themeComp;
+    liveCompRef.current = liveComp;
+    const state = cacheHit
+      ? (cached.state as EditorState)
+      : EditorState.create({
+          doc: session.text,
+          extensions: [
+            ...extensions,
+            themeComp.of(resolved === 'dark' ? oneDark : []),
+            liveComp.of(w.viewMode === 'live' ? createLivePreview(liveConfig) : []),
+            EditorView.updateListener.of((update) => {
+              if (update.docChanged) {
+                const text = update.state.doc.toString();
+                const sel = selectionOf(update.state);
+                session.applyEdit(text, { anchor: sel.anchor, head: sel.head });
+                doc.autosave.schedule({ path, text, version: session.version });
+              }
+              if (update.selectionSet || update.docChanged) {
+                const head = update.state.selection.main.head;
+                const line = update.state.doc.lineAt(head);
+                w.setSelection({ line: line.number - 1, col: head - line.from });
+              }
+            }),
+            EditorView.domEventHandlers({
+              paste: (event, view) => {
+                const files = event.clipboardData?.files;
+                if (files && files.length > 0) {
+                  event.preventDefault();
+                  void insertAssets(files, view);
+                  return true;
+                }
+                return false;
+              },
+              drop: (event, view) => {
+                const files = event.dataTransfer?.files;
+                if (files && files.length > 0) {
+                  event.preventDefault();
+                  void insertAssets(files, view);
+                  return true;
+                }
+                return false;
+              },
+            }),
+            EditorView.contentAttributes.of({ 'aria-label': 'Markdown 源码编辑区' }),
+            // 非支持编码 → 只读（计划书 4.4）
+            EditorState.readOnly.of(!doc.encodingOk),
+            EditorView.editable.of(doc.encodingOk),
+          ],
+        });
     const view = new EditorView({ state, parent: host });
     w.editorViewRef.current = view;
     return () => {
       // R01：会话已被关闭/替换时不得回存旧状态（closeTab 已删除该条目）
       if (w.isSessionOpen(path, session)) {
-        w.editorStates.set(path, { session, state: view.state });
+        w.editorStates.set(path, { session, state: view.state, themeComp, liveComp });
       } else {
         w.editorStates.delete(path);
       }
@@ -182,18 +195,20 @@ export function EditorPane() {
 
   // 主题切换：不重建视图，只重配主题 compartment（撤销历史保留）
   useEffect(() => {
+    const themeComp = themeCompRef.current;
     const view = w.editorViewRef.current;
-    if (view) {
-      view.dispatch({ effects: themeComp.current.reconfigure(resolved === 'dark' ? oneDark : []) });
+    if (themeComp && view) {
+      view.dispatch({ effects: themeComp.reconfigure(resolved === 'dark' ? oneDark : []) });
     }
   }, [resolved, w.editorViewRef]);
 
   // 实时渲染开关：仅在"实时"模式下启用装饰层
   useEffect(() => {
+    const liveComp = liveCompRef.current;
     const view = w.editorViewRef.current;
-    if (view) {
+    if (liveComp && view) {
       view.dispatch({
-        effects: liveComp.current.reconfigure(w.viewMode === 'live' ? createLivePreview(liveConfig) : []),
+        effects: liveComp.reconfigure(w.viewMode === 'live' ? createLivePreview(liveConfig) : []),
       });
     }
   }, [w.viewMode, liveConfig, w.editorViewRef]);

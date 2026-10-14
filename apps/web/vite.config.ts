@@ -26,7 +26,10 @@ const aliases = Object.fromEntries(
  *   style-src 保留 'unsafe-inline'（脚本仍严格 self）；
  * - mermaid v11 可能使用 blob worker；图片允许 data/blob（附件预览）与 http(s)（用户
  *   点击"本次加载"后的显式授权加载——授权前拦截由字符串级中和保证，R12）；
- * - ipc: 为 Tauri 2 桌面容器复用本构建产物时的 IPC 通道（Web 部署无副作用）。
+ * - ipc: 为 Tauri 2 桌面容器复用本构建产物时的 IPC 通道（Web 部署无副作用）；
+ * - connect-src 放行 http(s)：同步服务器是用户自部署、任意主机/端口（设置页
+ *   配置），静态 CSP 无法枚举。脚本仍严格 'self'；网络内容本就按不可信处理
+ *   （图片已放行 http(s)），不构成额外脚本面。
  */
 const cspPlugin: Plugin = {
   name: 'inject-csp',
@@ -38,7 +41,7 @@ const cspPlugin: Plugin = {
       "style-src 'self' 'unsafe-inline'",
       "img-src 'self' data: blob: https: http:",
       "font-src 'self' data:",
-      "connect-src 'self' ipc: http://ipc.localhost",
+      "connect-src 'self' ipc: http://ipc.localhost http: https:",
       "media-src 'self' blob:",
       "worker-src 'self' blob:",
       "base-uri 'self'",

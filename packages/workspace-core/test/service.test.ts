@@ -184,6 +184,34 @@ describe('WorkspaceService 文档操作', () => {
     await expect(importWorkspacePackage(ws, zip)).rejects.toThrow();
   });
 
+  it('CR08：私有路径的等价表示（前导 ./、反斜杠）不得写入 .md-editor', async () => {
+    const { ws } = await makeWs();
+    const zip = zipSync({
+      './.md-editor/workspace-id': strToU8('IMPORTED_WORKSPACE_ID'),
+      '.md-editor\\workspace.json': strToU8('{"name":"evil"}'),
+      '.md-editor2/合法.md': strToU8('LEGAL'),
+    });
+    const result = await importWorkspacePackage(ws, zip);
+    // 两种私有路径等价表示都被跳过，合法的 .md-editor2 用户路径正常导入
+    expect(result.skipped).toEqual(['.md-editor/workspace-id', '.md-editor/workspace.json']);
+    expect(result.imported).toEqual(['.md-editor2/合法.md']);
+  });
+
+  it('CR09：导入改写保留链接的 query 与 fragment', async () => {
+    const { ws } = await makeWs();
+    await ws.createDocument('notes/target.md', 'EXISTING');
+    const zip = zipSync({
+      'notes/target.md': strToU8('IMPORTED_TARGET'),
+      'notes/source.md': strToU8('[锚点](target.md#heading) 与 [查询](target.md?view=1#sec) 与 [不改](other.md#h)'),
+    });
+    const result = await importWorkspacePackage(ws, zip);
+    expect(result.imported).toContain('notes/target (1).md');
+    const source = await ws.readDocument('notes/source.md');
+    expect(source.text).toContain('[锚点](target%20(1).md#heading)');
+    expect(source.text).toContain('[查询](target%20(1).md?view=1#sec)');
+    expect(source.text).toContain('[不改](other.md#h)');
+  });
+
   it('R10：重名导入后包内引用按映射改写，不指向现有无关文档', async () => {
     const { ws } = await makeWs();
     await ws.createDocument('notes/target.md', 'EXISTING_UNRELATED_DOC');
@@ -233,5 +261,84 @@ describe('bootstrap 契约', () => {
     const { ws } = await makeWs();
     const boot: WorkspaceBootstrap = { storage: ws.storage, metadata: new MemoryMetadata() };
     expect(boot.storage.kind).toBe('memory');
+  });
+});
+
+describe('CR04 readDocument 一致快照', () => {
+  it('无 readWithStat 的存储：读取窗口内外部写入触发重试，不返回撕裂组合', async () => {
+    const { ws } = await makeWs();
+    const storage = ws.storage as MemoryStorage;
+    await storage.write('doc.md', new TextEncoder().encode('OLD_DISK_CONTENT'));
+    // 模拟外部写入恰好在「第一次列目录」与「读正文」之间发生
+    const originalList = storage.list.bind(storage);
+    let listCalls = 0;
+    storage.list = async () => {
+      listCalls += 1;
+      if (listCalls === 2) {
+        // 读正文前的这一次列表之后、读取完成前：外部更新落地
+        await storage.write('doc.md', new TextEncoder().encode('EXTERNAL_UPDATE'));
+      }
+      return originalList();
+    };
+    const doc = await ws.readDocument('doc.md');
+    // 撕裂组合（旧正文 + 新基线）不允许出现：要么读到旧文与旧时间，要么重读到一致的新版本
+    if (doc.text === 'OLD_DISK_CONTENT') {
+      const stat = (await storage.list()).find((s) => s.path === 'doc.md');
+      expect(stat!.mtimeMs).toBe(doc.mtimeMs);
+    } else {
+      expect(doc.text).toBe('EXTERNAL_UPDATE');
+    }
+  });
+
+  it('实现 readWithStat 的存储：bytes 与 mtime 原子返回', async () => {
+    const { ws, storage } = await makeWs();
+    (storage as unknown as { readWithStat: unknown }).readWithStat = async (path: string) => {
+      const f = storage.files.get(path);
+      if (!f) throw new Error(`文件不存在：${path}`);
+      return { bytes: f.bytes, mtimeMs: f.mtimeMs, size: f.bytes.byteLength };
+    };
+    await storage.write('doc.md', new TextEncoder().encode('# 原子读取'));
+    const doc = await ws.readDocument('doc.md');
+    expect(doc.text).toBe('# 原子读取');
+    expect(doc.mtimeMs).toBe(storage.files.get('doc.md')!.mtimeMs);
+    expect(doc.size).toBe(storage.files.get('doc.md')!.bytes.byteLength);
+  });
+});
+
+describe('第四轮：renamePath 大小写改名的边界（内存存储可同名异体并存）', () => {
+  it('精确大小写的同名异体文件存在时，大小写改名被拒绝（不静默覆盖）', async () => {
+    const { ws, storage } = await makeWs();
+    await ws.createDocument('todo.md', '小写内容');
+    // 同名异体并存只能来自存储层直写（同步/大小写敏感设备）——
+    // createDocument 本身按大小写不敏感查重，会拒绝 TODO.md
+    await storage.write('TODO.md', new TextEncoder().encode('大写内容'));
+    await expect(ws.renamePath('todo.md', 'TODO.md')).rejects.toThrow('目标已存在');
+    // 双方内容均未被破坏
+    expect((await ws.readDocument('todo.md')).text).toBe('小写内容');
+    expect((await ws.readDocument('TODO.md')).text).toBe('大写内容');
+  });
+
+  it('两跳中途失败：仍处临时名的文件回滚回原名，源文件可读', async () => {
+    const { ws, storage } = await makeWs();
+    await ws.createDocument('readme.md', '重要内容');
+    // 注入故障：写入目标名（第二跳）时失败一次
+    const originalWrite = storage.write.bind(storage);
+    let failed = false;
+    storage.write = async (path: string, bytes: Uint8Array, opts?: { expectedMtimeMs?: number }) => {
+      if (path === 'Readme.md' && !failed) {
+        failed = true;
+        throw new Error('模拟写入故障');
+      }
+      return originalWrite(path, bytes, opts);
+    };
+    await expect(ws.renamePath('readme.md', 'Readme.md')).rejects.toThrow('模拟写入故障');
+    // 回滚后源文件仍在且内容完整（临时名已被清掉）
+    expect((await ws.readDocument('readme.md')).text).toBe('重要内容');
+    const files = (await storage.list()).map((s) => s.path);
+    expect(files.some((p) => p.includes('.renaming-tmp'))).toBe(false);
+    // 故障解除后重试成功
+    const renamed = await ws.renamePath('readme.md', 'Readme.md');
+    void renamed;
+    expect((await ws.readDocument('Readme.md')).text).toBe('重要内容');
   });
 });

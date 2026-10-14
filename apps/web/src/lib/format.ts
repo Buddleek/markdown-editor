@@ -2,9 +2,16 @@ import type { Command, EditorView } from '@codemirror/view';
 
 type Cmd = Command;
 
+/** 只读文档（非 UTF-8）拒绝程序化修改：readOnly 只拦截用户键入，
+ *  不拦截 dispatch——工具栏命令、快捷键都会绕过，必须显式防护。 */
+function readOnly(view: EditorView): boolean {
+  return view.state.readOnly;
+}
+
 /** 行前缀切换：全部已带前缀则去除，否则添加。 */
 function toggleLinePrefix(prefix: string, stripPattern: RegExp): Cmd {
   return (view: EditorView) => {
+    if (readOnly(view)) return false;
     const { state } = view;
     const range = state.selection.main;
     const first = state.doc.lineAt(range.from).number;
@@ -36,6 +43,7 @@ function toggleLinePrefix(prefix: string, stripPattern: RegExp): Cmd {
 /** 标题：将所选行设为指定级别；已是该级别则取消。 */
 function setHeading(level: number): Cmd {
   return (view: EditorView) => {
+    if (readOnly(view)) return false;
     const { state } = view;
     const range = state.selection.main;
     const first = state.doc.lineAt(range.from).number;
@@ -73,6 +81,7 @@ function setHeading(level: number): Cmd {
 /** 行内包裹切换（粗体/斜体/行内代码）。 */
 function toggleWrap(marker: string, placeholder: string): Cmd {
   return (view: EditorView) => {
+    if (readOnly(view)) return false;
     const { state } = view;
     const range = state.selection.main;
     const text = state.sliceDoc(range.from, range.to);
@@ -127,6 +136,7 @@ export const heading3 = setHeading(3);
 
 /** 插入链接：选中文本作为链接文字，光标落在 URL 处。 */
 export const insertLink: Cmd = (view) => {
+  if (readOnly(view)) return false;
   const { state } = view;
   const range = state.selection.main;
   const text = state.sliceDoc(range.from, range.to) || '链接文本';
@@ -141,6 +151,7 @@ export const insertLink: Cmd = (view) => {
 
 /** 围栏代码块包裹。 */
 export const toggleCodeBlock: Cmd = (view) => {
+  if (readOnly(view)) return false;
   const { state } = view;
   const range = state.selection.main;
   const first = state.doc.lineAt(range.from);

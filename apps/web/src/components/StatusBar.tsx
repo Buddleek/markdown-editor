@@ -42,21 +42,33 @@ export function StatusBar() {
           tabIndex={snapshot?.state === 'error' ? 0 : undefined}
           title={
             snapshot?.state === 'error'
-              ? '保存失败：点击重试'
+              ? doc.externalConflict
+                ? '文件已被外部修改：点击选择处理方式'
+                : '保存失败：点击重试'
               : '点击立即保存（Ctrl+S）'
           }
           onClick={async () => {
             if (snapshot?.state === 'error') {
-              await doc.queue.retryNow();
+              // CR03：外部修改冲突必须显式选择处理方式，直接重试只会再次安全失败
+              if (doc.externalConflict) {
+                w.promptExternalConflict(w.activePath!);
+              } else {
+                await doc.queue.retryNow();
+              }
             } else {
               w.saveActiveNow();
             }
           }}
           onKeyDown={async (e) => {
-            if (e.key === 'Enter' && snapshot?.state === 'error') await doc.queue.retryNow();
+            if (e.key === 'Enter' && snapshot?.state === 'error') {
+              if (doc.externalConflict) w.promptExternalConflict(w.activePath!);
+              else await doc.queue.retryNow();
+            }
           }}
         >
-          {saveStateText(snapshot?.state ?? 'clean', snapshot?.lastSavedAt ?? null, snapshot?.errorMessage ?? null)}
+          {doc.externalConflict && snapshot?.state === 'error'
+            ? '文件已被外部修改 · 点击处理'
+            : saveStateText(snapshot?.state ?? 'clean', snapshot?.lastSavedAt ?? null, snapshot?.errorMessage ?? null)}
         </span>
       )}
       {doc && !doc.encodingOk && <span style={{ color: 'var(--danger)' }}>非 UTF-8 · 只读</span>}

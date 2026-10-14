@@ -12,27 +12,131 @@ export interface OutlineItem {
   line: number;
 }
 
-/** 提取 ATX 标题大纲，跳过围栏代码块内的 # 行。 */
+/**
+ * 提取标题大纲。口径必须与预览侧保持一致（R15）：PreviewPane 按文档顺序给
+ * 「不在引用/列表容器内的顶层流内 h1–h6」编号，本函数必须产出同一集合、同一顺序：
+ * - ATX：0–3 空格缩进 + #{1,6} + 空格 + 非空文本；
+ * - Setext：段落行后跟仅含 `=`（一级）或 `-`（二级）的下划线行（0–3 缩进）；
+ * - 单行原始 HTML 标题（<h2>x</h2>，rehype-raw 后成为真实标题元素）；
+ * - 主题分割线（*** / ___ / - - -）、HTML 块、表格行都会中断段落，
+ *   其后的下划线行不再构成幻影标题（预览中不渲染为标题）；
+ * - 跳过围栏代码块、容器（引用/列表）内标题、缩进 ≥4 的代码块；
+ * - 围栏闭合须与开启标记同字符、长度不小于开启标记且无 info 串
+ *   （````md 块内的 ``` 行是内容，不闭合）。
+ */
 export function buildOutline(text: string): OutlineItem[] {
   const items: OutlineItem[] = [];
-  let inFence = false;
-  let fenceMarker = '';
-  text.split('\n').forEach((raw, line) => {
+  let fence: { char: string; len: number } | null = null;
+  let lastPara: number | null = null; // 可被 setext 下划线引用的段落行
+  let inContainer = false; // 上一行是引用/列表（纯文本行是它的懒续行）
+  let inHtmlBlock = false; // 原始 HTML 块（至空行结束）：内部无标题无段落
+  let inTable = false; // GFM 表格体：表格行中断段落
+  const lines = text.split('\n');
+  const isTableDelimiter = (s: string): boolean =>
+    /^[ |:-]+$/.test(s) && s.includes('-') && s.includes('|');
+  for (let line = 0; line < lines.length; line++) {
+    const raw = lines[line] ?? '';
+    const fenceOpen = /^ {0,3}(`{3,}|~{3,})/.exec(raw);
+    if (fence) {
+      const closing = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(raw);
+      if (closing && closing[1][0] === fence.char && closing[1].length >= fence.len) fence = null;
+      continue;
+    }
+    if (fenceOpen) {
+      fence = { char: fenceOpen[1][0], len: fenceOpen[1].length };
+      lastPara = null;
+      inContainer = false;
+      inHtmlBlock = false;
+      continue;
+    }
+    const indent = raw.length - raw.trimStart().length;
+    if (raw.trim() === '') {
+      lastPara = null;
+      inContainer = false;
+      inHtmlBlock = false;
+      continue;
+    }
+    if (indent >= 4) {
+      // 缩进代码块：不能作为段落行，也不含标题
+      lastPara = null;
+      inContainer = false;
+      continue;
+    }
     const trimmed = raw.trimStart();
-    if (!inFence && /^(```|~~~)/.test(trimmed)) {
-      inFence = true;
-      fenceMarker = trimmed.slice(0, 3);
-      return;
+    if (inHtmlBlock) {
+      // HTML 块内部：不出标题（单行标题已在进入前识别）
+      lastPara = null;
+      continue;
     }
-    if (inFence) {
-      if (trimmed.startsWith(fenceMarker)) inFence = false;
-      return;
+    // 单行原始 HTML 标题（<h2>x</h2>）：rehype-raw 后预览渲染为真实标题并参与编号
+    const rawHeading = /^<h([1-6])\b[^>]*>([^<]*\S[^<]*)<\/h\1>\s*$/.exec(trimmed);
+    if (rawHeading) {
+      items.push({ level: Number(rawHeading[1]), text: rawHeading[2].trim(), line });
+      lastPara = null;
+      inContainer = false;
+      continue;
     }
-    const m = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(raw);
-    if (m && m[1] && m[2]) {
-      items.push({ level: m[1].length, text: m[2], line });
+    // 容器行（引用 / 列表）：其内标题不入大纲，与预览侧 DOM 过滤一致
+    if (/^(>|(?:[-*+]|\d{1,9}[.)])\s)/.test(trimmed)) {
+      lastPara = null;
+      inContainer = true;
+      continue;
     }
-  });
+    // 表格（GFM）：表头行含 | 且下一行是分隔行 → 进入表格模式；表体内含 | 的
+    // 行都是表格行（中断段落）。表后的下划线行不含 |、结束表格，作为普通行
+    // 处理——此时 lastPara 已被清空，不再构成幻影标题（预览中同样不渲染）。
+    if (inTable) {
+      if (trimmed.includes('|')) {
+        lastPara = null;
+        continue;
+      }
+      inTable = false; // 无 | 的行结束表格，继续按普通行处理
+    }
+    if (trimmed.includes('|') && line + 1 < lines.length && isTableDelimiter(lines[line + 1] ?? '')) {
+      inTable = true;
+      lastPara = null;
+      inContainer = false;
+      continue;
+    }
+    // Setext 下划线：仅 = 或 - 字符构成（空白结尾）；有在先段落时成立。
+    // 注意先于主题分割线判定——CommonMark 中有打开段落时 `---` 是 h2 下划线
+    const underline = /^(=+|-+)$/.exec(trimmed);
+    if (underline) {
+      if (!inContainer && lastPara !== null) {
+        items.push({
+          level: underline[1][0] === '=' ? 1 : 2,
+          text: (lines[lastPara] ?? '').trim(),
+          line: lastPara,
+        });
+      }
+      lastPara = null;
+      inContainer = false;
+      continue;
+    }
+    // 主题分割线（*** / ___ / - - -，≥3 个同一字符）：中断段落，防幻影 setext
+    const compact = trimmed.replace(/\s+/g, '');
+    if (compact.length >= 3 && /^[-*_]+$/.test(compact) && new Set(compact).size === 1) {
+      lastPara = null;
+      inContainer = false;
+      continue;
+    }
+    const atx = /^ {0,3}(#{1,6})(?:\s+(.+?))?\s*#*\s*$/.exec(raw);
+    if (atx && atx[1] && atx[2]) {
+      items.push({ level: atx[1].length, text: atx[2], line });
+      lastPara = null;
+      inContainer = false;
+      continue;
+    }
+    // 原始 HTML 块起始（标签或注释）：进入块模式直至空行
+    if (/^<[a-zA-Z]/.test(trimmed) || trimmed.startsWith('<!--')) {
+      inHtmlBlock = true;
+      lastPara = null;
+      inContainer = false;
+      continue;
+    }
+    // 纯文本行：容器后的懒续行不算顶层段落；段落只记首行（setext 跳段首）
+    if (!inContainer && lastPara === null) lastPara = line;
+  }
   return items;
 }
 
@@ -57,22 +161,47 @@ export function searchInDocument(text: string, query: string, opts: DocSearchOpt
   const hits: DocHit[] = [];
   const lines = text.split('\n');
   for (let i = 0; i < lines.length && hits.length < maxHits; i++) {
-    const lower = (lines[i] ?? '').toLowerCase();
+    const line = lines[i] ?? '';
+    // 大小写折叠可能变长（如 İ → i̇ 占两个码元）：在折叠串上找命中，
+    // 列号经映射表换算回原串（UTF-16 码元），保证 snippet 高亮不错位
+    const lower = line.toLowerCase();
+    const map = buildLowerMap(line, lower);
     let from = 0;
     for (;;) {
       const idx = lower.indexOf(needle, from);
       if (idx === -1) break;
+      const endLower = idx + needle.length;
       hits.push({
         line: i,
-        startCol: idx,
-        endCol: idx + needle.length,
-        lineText: lines[i] ?? '',
+        startCol: originalIndexOf(map, idx),
+        endCol: endLower >= lower.length ? line.length : originalIndexOf(map, endLower),
+        lineText: line,
       });
       from = idx + Math.max(needle.length, 1);
       if (hits.length >= maxHits) break;
     }
   }
   return hits;
+}
+
+/** line 的每个码元经小写折叠后在折叠串中的起点表。 */
+function buildLowerMap(line: string, lower: string): number[] {
+  const map: number[] = new Array(line.length);
+  let li = 0;
+  for (let i = 0; i < line.length; i++) {
+    map[i] = li;
+    li += line[i].toLowerCase().length;
+  }
+  // 逐字符折叠与整串折叠不一致时（如希腊词尾 ς），退化为恒等映射
+  return li === lower.length ? map : map.map((_, i) => i);
+}
+
+/** 折叠串下标 → 原串下标：第一个折叠起点不小于它的原码元。 */
+function originalIndexOf(map: number[], lowerIdx: number): number {
+  for (let i = 0; i < map.length; i++) {
+    if (map[i] >= lowerIdx) return i;
+  }
+  return map.length;
 }
 
 /** 命中片段预览：以命中为中心截取窗口，标注命中区间。 */

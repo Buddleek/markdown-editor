@@ -23,6 +23,9 @@ export function Button({
   );
 }
 
+/** 模态栈：Esc 只关闭最上层对话框（历史面板内嵌确认框时两层不同时关闭）。 */
+const modalStack: symbol[] = [];
+
 /** 模态对话框：Esc 关闭 + 点击遮罩关闭 + 基础焦点管理。 */
 export function Modal({
   title,
@@ -36,14 +39,24 @@ export function Modal({
   width?: number;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const idRef = useRef(Symbol('modal'));
 
   useEffect(() => {
+    const myId = idRef.current;
+    modalStack.push(myId);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key !== 'Escape') return;
+      if (modalStack[modalStack.length - 1] !== myId) return;
+      e.preventDefault();
+      onClose();
     };
     document.addEventListener('keydown', onKey);
     ref.current?.querySelector<HTMLElement>('input, textarea, button')?.focus();
-    return () => document.removeEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      const i = modalStack.indexOf(myId);
+      if (i !== -1) modalStack.splice(i, 1);
+    };
   }, [onClose]);
 
   return (
@@ -61,6 +74,7 @@ export function Modal({
   );
 }
 
+/** 确认对话框：异步操作期间禁用按钮防重复提交；失败时提示并保持打开可重试。 */
 export function ConfirmDialog({
   title,
   message,
@@ -73,16 +87,44 @@ export function ConfirmDialog({
   message: ReactNode;
   confirmText?: string;
   danger?: boolean;
-  onConfirm: () => void;
+  onConfirm: () => void | Promise<void>;
   onCancel: () => void;
 }) {
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+
+  const run = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await onConfirm();
+    } catch (err) {
+      toast.show(err instanceof Error ? err.message : String(err), { kind: 'error' });
+      setBusy(false);
+      return; // 失败保持对话框打开：可重试或取消，不吞掉操作结果
+    }
+    setBusy(false);
+  };
+
   return (
-    <Modal title={title} onClose={onCancel} width={420}>
+    <Modal
+      title={title}
+      onClose={() => {
+        if (!busy) onCancel();
+      }}
+      width={420}
+    >
       <p className="confirm-message">{message}</p>
       <div className="modal-actions">
-        <Button onClick={onCancel}>取消</Button>
-        <Button variant={danger ? 'danger' : 'primary'} onClick={onConfirm}>
-          {confirmText}
+        <Button
+          onClick={() => {
+            if (!busy) onCancel();
+          }}
+        >
+          取消
+        </Button>
+        <Button variant={danger ? 'danger' : 'primary'} disabled={busy} onClick={() => void run()}>
+          {busy ? '处理中…' : confirmText}
         </Button>
       </div>
     </Modal>
