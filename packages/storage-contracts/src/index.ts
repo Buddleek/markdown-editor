@@ -62,6 +62,12 @@ export interface StorageProvider {
 
   init(): Promise<void>;
   list(dir?: string): Promise<StatInfo[]>;
+  /**
+   * 完整列举（无条目上限，P3 >5000 条目工作区）：同步等必须拿到全量列表的
+   * 场景专用，代价是巨型目录下耗时更长；UI 树继续用 list() 的截断保护。
+   * 可选能力：未实现时调用方以 list() 兜底（其未被截断的结果即完整）。
+   */
+  listAll?(dir?: string): Promise<StatInfo[]>;
   read(path: string): Promise<Uint8Array>;
   /**
    * 内容与版本来自同一次调用（CR04）。未实现时上层以「读前后校验版本并重试」

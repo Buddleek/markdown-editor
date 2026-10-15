@@ -1,6 +1,7 @@
 import {
   ExternalChangeError,
   type MetadataStore,
+  type StatInfo,
   type StorageProvider,
   type WriteResult,
 } from '@md/storage-contracts';
@@ -149,9 +150,22 @@ export class WorkspaceService {
     );
   }
 
-  /** 列出全部用户可见文件（排除 .md-editor）。 */
+  /** 列出全部用户可见文件（排除 .md-editor）。可能有截断上限（UI 树保护）。 */
   async listFiles(): Promise<FileInfo[]> {
-    const stats = await this.storage.list();
+    return this.toFileInfos(await this.storage.list());
+  }
+
+  /**
+   * 完整列举（P3 >5000 条目工作区，同步等全量场景专用）：存储支持 listAll
+   * 时无上限；否则退回 list()（未截断即完整）。过滤与排序口径与 listFiles 一致。
+   */
+  async listAllFiles(): Promise<FileInfo[]> {
+    const storage = this.storage as StorageProvider & { listAll?: () => Promise<StatInfo[]> };
+    const stats = storage.listAll ? await storage.listAll() : await this.storage.list();
+    return this.toFileInfos(stats);
+  }
+
+  private async toFileInfos(stats: StatInfo[]): Promise<FileInfo[]> {
     const out: FileInfo[] = [];
     for (const s of stats) {
       if (s.kind !== 'file') continue;

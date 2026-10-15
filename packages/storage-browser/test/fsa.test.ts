@@ -105,6 +105,21 @@ describe('FileSystemAccessStorage（可授权目录，计划书 1.3/5.4）', () 
     expect(new TextDecoder().decode(await storage.read('notes/计划.md'))).toBe('# 本地目录文档');
   });
 
+
+  it('P3：超过上限时 list() 截断置位，listAll() 返回全量', async () => {
+    const { root } = mockRoot();
+    const storage = new FileSystemAccessStorage(root);
+    const total = FileSystemAccessStorage.MAX_ENTRIES + 5;
+    for (let i = 0; i < total; i++) {
+      await storage.write(`bulk-${String(i).padStart(4, '0')}.md`, new TextEncoder().encode('x'));
+    }
+    const capped = await storage.list();
+    expect(storage.isListTruncated()).toBe(true);
+    expect(capped.filter((s2) => s2.kind === 'file').length).toBeLessThan(total);
+    const all = await storage.listAll();
+    expect(storage.isListTruncated()).toBe(false);
+    expect(all.filter((s2) => s2.kind === 'file').length).toBe(total);
+  });
   it('外部修改检测：expectedMtimeMs 不匹配抛 ExternalChangeError', async () => {
     const { root } = mockRoot();
     const storage = new FileSystemAccessStorage(root);

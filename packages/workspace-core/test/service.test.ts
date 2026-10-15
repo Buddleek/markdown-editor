@@ -242,6 +242,27 @@ describe('WorkspaceService 文档操作', () => {
   });
 });
 
+describe('P3：完整列举 listAllFiles（>5000 条目工作区）', () => {
+  it('存储支持 listAll 时无上限；不支持时退回 list()；过滤与排序口径一致', async () => {
+    const { ws, storage } = await makeWs();
+    class CappedStorage {
+      lastListTruncated = false;
+      listAllCalls = 0;
+      list() { return this.listAllRaw().slice(0, 2); }
+      listAll() { this.listAllCalls += 1; return this.listAllRaw(); }
+      listAllRaw() {
+        return [".md-editor/meta.json", "b.md", "a.md", "a.txt"].map((p2) => ({ path: p2, kind: "file" as const, size: 1, mtimeMs: 1 }));
+      }
+    }
+    Object.setPrototypeOf(storage, new CappedStorage());
+    const capped = await ws.listFiles();
+    expect(capped.map((f) => f.path)).toEqual(["b.md"]); // 截断的 UI 列表（前 2 条被 .md-editor 滤掉一条）
+    const all = await ws.listAllFiles();
+    expect(storage.listAllCalls).toBe(1);
+    expect(all.map((f) => f.path)).toEqual(["a.md", "a.txt", "b.md"]); // 完整 + 过滤 .md-editor + zh 排序
+  });
+});
+
 describe('外部修改保护（接口契约）', () => {
   it('expectedMtimeMs 不匹配时抛出 ExternalChangeError', async () => {
     const { ws } = await makeWs();

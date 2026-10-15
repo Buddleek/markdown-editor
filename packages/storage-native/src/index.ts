@@ -89,6 +89,14 @@ export class TauriStorage implements StorageProvider {
     return out;
   }
 
+  /** 完整列举（P3 >5000 条目工作区，同步用）：无上限；UI 树仍走 list() 的截断保护。 */
+  async listAll(): Promise<StatInfo[]> {
+    this.lastListTruncated = false;
+    const out: StatInfo[] = [];
+    await this.walk('', out, { left: Number.POSITIVE_INFINITY });
+    return out;
+  }
+
   async read(path: string): Promise<Uint8Array> {
     return fs.readFile(this.abs(path));
   }
