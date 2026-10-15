@@ -56,8 +56,11 @@ export function applySettings(settings: AppSettings): void {
 }
 
 // ---------- 同步设置（M4 客户端） ----------
-// v0 简化：设备令牌保存在本机 localStorage；桌面版应迁移到系统凭据库
-// （计划书 7.2），此处如实声明。
+// 设备令牌经 credentials.ts 凭据存储保存（浏览器 localStorage 独立键 /
+// 桌面应用数据目录凭据文件），不再与普通设置同存于本 JSON；旧版本遗留
+// 在设置 JSON 里的令牌在读取时自动迁移。
+
+import { clearToken, getToken, importLegacyToken, setToken } from './credentials.js';
 
 export interface SyncSettings {
   serverUrl: string;
@@ -97,15 +100,27 @@ export function loadSyncSettings(): SyncSettings | null {
       return null;
     }
     const parsed = JSON.parse(raw) as Partial<SyncSettings>;
-    if (typeof parsed.serverUrl !== 'string' || typeof parsed.token !== 'string' || typeof parsed.deviceId !== 'string') {
+    if (typeof parsed.serverUrl !== 'string' || typeof parsed.deviceId !== 'string') {
       cachedSync = null;
       return null;
+    }
+    // 令牌：凭据存储为准；旧版本遗留在 JSON 里则迁移过去
+    let token = getToken();
+    if (typeof parsed.token === 'string' && parsed.token) {
+      if (token !== parsed.token) importLegacyToken(parsed.token);
+      token = parsed.token;
+      delete (parsed as { token?: string }).token;
+      try {
+        localStorage.setItem(SYNC_KEY, JSON.stringify({ ...parsed, token: '' }));
+      } catch {
+        // 迁移重写失败不影响读取
+      }
     }
     const settings: SyncSettings = {
       serverUrl: parsed.serverUrl,
       deviceName: typeof parsed.deviceName === 'string' ? parsed.deviceName : '未命名设备',
       deviceId: parsed.deviceId,
-      token: parsed.token,
+      token: token ?? '',
       lastSyncAt: typeof parsed.lastSyncAt === 'number' ? parsed.lastSyncAt : null,
       autoSync: parsed.autoSync === true,
       autoSyncIntervalMin: clamp(Number(parsed.autoSyncIntervalMin), 1, 60, SYNC_DEFAULT_INTERVAL),
@@ -119,9 +134,11 @@ export function loadSyncSettings(): SyncSettings | null {
 }
 
 export function saveSyncSettings(settings: SyncSettings): void {
-  cachedSync = settings;
+  // 令牌入凭据存储；localStorage 只留非敏感字段（token 置空占位）
+  if (settings.token) setToken(settings.token);
+  cachedSync = { ...settings, token: settings.token };
   try {
-    localStorage.setItem(SYNC_KEY, JSON.stringify(settings));
+    localStorage.setItem(SYNC_KEY, JSON.stringify({ ...settings, token: '' }));
   } catch {
     // 写入失败不阻塞 UI
   }
@@ -130,6 +147,7 @@ export function saveSyncSettings(settings: SyncSettings): void {
 
 export function clearSyncSettings(): void {
   cachedSync = null;
+  clearToken();
   try {
     localStorage.removeItem(SYNC_KEY);
   } catch {

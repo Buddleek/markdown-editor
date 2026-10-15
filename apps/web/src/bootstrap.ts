@@ -1,6 +1,7 @@
 import { IndexedDbStorage, createBrowserWorkspace } from '@md/storage-browser';
 import { WorkspaceService } from '@md/workspace-core';
 import type { WorkspaceBootstrap } from '@md/storage-contracts';
+import { registerCredentialStore } from './lib/credentials.js';
 import {
   clearDirectoryHandle,
   createFileSystemAccessWorkspace,
@@ -13,6 +14,17 @@ import {
 /** Tauri 2 运行时检测（@tauri-apps/api 注入的内部对象）。 */
 export function isTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+/**
+ * 凭据存储初始化（main.tsx 渲染前调用，先于 hydrateCredentials）：
+ * Tauri 桌面注册 appDataDir 凭据文件实现；浏览器用默认 localStorage 实现。
+ */
+export async function initCredentials(): Promise<void> {
+  if (isTauri()) {
+    const { TauriCredentialStore } = await import('@md/storage-native');
+    registerCredentialStore(new TauriCredentialStore());
+  }
 }
 
 export interface StorageDescription {

@@ -2,6 +2,7 @@ import { appDataDir, join } from '@tauri-apps/api/path';
 import * as dialog from '@tauri-apps/plugin-dialog';
 import * as fs from '@tauri-apps/plugin-fs';
 import {
+  CredentialStore,
   ExternalChangeError,
   type MetadataStore,
   type StatInfo,
@@ -342,6 +343,41 @@ export class WorkspaceCancelledError extends Error {
   constructor() {
     super('用户取消了工作区目录选择');
     this.name = 'WorkspaceCancelledError';
+  }
+}
+
+/**
+ * 桌面凭据存储（同步设备令牌，计划书 7.2 v1）：
+ * appDataDir/sync-credentials.json 单文件。独立于 WebView 站点数据——
+ * 清理浏览器数据不影响；文件随用户配置目录 ACL 保护。
+ * 系统凭据库（keyring/stronghold）迁移时仅替换本实现内部。
+ */
+export class TauriCredentialStore implements CredentialStore {
+  readonly kind = 'native' as const;
+
+  private async file(): Promise<string> {
+    return join(await appDataDir(), 'sync-credentials.json');
+  }
+
+  async load(): Promise<string | null> {
+    try {
+      const file = await this.file();
+      if (!(await fs.exists(file))) return null;
+      const parsed = JSON.parse(new TextDecoder().decode(await fs.readFile(file))) as { token?: string };
+      return typeof parsed.token === 'string' ? parsed.token : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async save(token: string): Promise<void> {
+    const file = await this.file();
+    await fs.writeFile(file, new TextEncoder().encode(JSON.stringify({ token })));
+  }
+
+  async remove(): Promise<void> {
+    const file = await this.file();
+    if (await fs.exists(file)) await fs.remove(file);
   }
 }
 

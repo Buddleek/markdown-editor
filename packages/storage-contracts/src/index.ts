@@ -86,6 +86,18 @@ export interface MetadataStore {
   keys(prefix?: string): Promise<string[]>;
 }
 
+/**
+ * 凭据存储（同步设备令牌等敏感值，计划书 7.2）。
+ * 平台实现负责落点安全：浏览器为独立 localStorage 键，桌面为应用数据目录
+ * 凭据文件（后续可替换系统凭据库）。使用方先 load 到内存，之后同步读取。
+ */
+export interface CredentialStore {
+  readonly kind: 'browser' | 'native';
+  load(): Promise<string | null>;
+  save(token: string): Promise<void>;
+  remove(): Promise<void>;
+}
+
 /** 外部修改冲突：底层发现 expectedMtimeMs 与实际不符时抛出。 */
 export class ExternalChangeError extends Error {
   constructor(public readonly path: string) {
