@@ -14,7 +14,7 @@
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit -p apps/web/tsconfig.json",
     "e2e": "playwright test -c tests/e2e/playwright.config.ts",
-    "gen:fixtures": "node scripts/gen-special-fixtures.mjs",
+    "gen:fixtures": "node scripts/gen-special-fixtures.mjs && node scripts/gen-syntax-fixtures.mjs",
     "gen:icons": "node scripts/gen-icons.mjs"
   },
   "devDependencies": {
