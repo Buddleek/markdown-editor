@@ -84,7 +84,8 @@ function opId(): string {
 
 function tryDecodeUtf8(bytes: Uint8Array): string | null {
   try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    // ignoreBOM=true 保留开头的 U+FEFF，重编码后才能保持原始 BOM 字节。
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
     return null; // 非 UTF-8（二进制附件），v0 不走文本同步
   }
@@ -262,10 +263,11 @@ export class WorkspaceSyncEngine {
 
     // ---------- 拉取 ----------
     let cursor = state.cursor;
-    for (let page = 0; page < MAX_PAGES; page++) {
+    pull: for (let page = 0; page < MAX_PAGES; page++) {
       const batch = await this.transport.listChanges(cursor, 200);
       for (const change of batch.changes) {
-        await this.applyRemoteChange(change, state, report);
+        // 附件暂时不可用时不越过本页。已应用项按版本幂等重放，失败项下轮重试。
+        if (!(await this.applyRemoteChange(change, state, report))) break pull;
       }
       cursor = batch.cursor;
       if (!batch.hasMore) break;
@@ -280,14 +282,16 @@ export class WorkspaceSyncEngine {
     change: import('./index.js').ServerChange,
     state: SyncEngineState,
     report: SyncReport,
-  ): Promise<void> {
-    if (change.deviceId === this.deviceId) return; // 自己的回声
+  ): Promise<boolean> {
+    if (change.deviceId === this.deviceId) return true; // 自己的回声
     // CR05：变更是按稳定 documentId 描述的，先反查它当前所在的本地路径
-    const path = this.pathForDocument(state, change.documentId);
+    let path = this.pathForDocument(state, change.documentId);
     const localFiles = await this.source.listFiles();
-    const localBytes = localFiles.find((f) => f.path === path)?.bytes ?? null;
-    const localHash = localBytes ? await sha256HexOf(localBytes) : null;
-    const prev = state.files[path];
+    let localBytes = localFiles.find((f) => f.path === path)?.bytes ?? null;
+    let localHash = localBytes ? await sha256HexOf(localBytes) : null;
+    let prev = state.files[path];
+    // 删除和改名同样必须检查版本，不能让日志重放破坏较新的内容。
+    if (prev && change.revision <= prev.revision) return true;
 
     if (change.deleted) {
       if (!localBytes) {
@@ -300,7 +304,7 @@ export class WorkspaceSyncEngine {
       } else {
         report.errors.push(`删除冲突：${path} 本地有修改，已保留`);
       }
-      return;
+      return true;
     }
 
     if (change.type === 'rename') {
@@ -311,50 +315,72 @@ export class WorkspaceSyncEngine {
           (localFiles.some((f) => f.path === toPath) || Boolean(state.files[toPath]));
         if (occupied) {
           report.errors.push(`改名未应用：${change.documentId} → ${toPath}（目标路径已被占用，双方文件均保留）`);
-          return;
+          return false;
         }
-        await this.source.writeFile(toPath, localBytes);
-        await this.source.removeFile(path);
+        if (toPath !== path) {
+          await this.source.writeFile(toPath, localBytes);
+          await this.source.removeFile(path);
+          delete state.files[path];
+        }
         // 键随路径迁移，稳定身份保持（CR05）
-        state.files[toPath] = { ...prev, documentId: change.documentId };
-        delete state.files[path];
+        state.files[toPath] = { ...prev, revision: change.revision, documentId: change.documentId };
         report.renamed += 1;
       } else {
         report.errors.push(`改名未应用：${change.documentId} → ${toPath}（本地有修改，已保留）`);
       }
-      return;
+      return true;
     }
 
     // upsert（含 create）
-    if (prev && change.revision <= prev.revision) return; // 已应用过
     let remoteBytes: Uint8Array | null = null;
     if (change.attachmentHash !== undefined) {
       // 二进制文档：按哈希经附件通道取回字节（SYNC-04）
       if (!this.transport.downloadAttachment) {
         report.errors.push(`跳过二进制文档（当前传输不支持附件通道）：${path}`);
-        return;
+        return false;
       }
       try {
         const downloaded = await this.transport.downloadAttachment(change.attachmentHash);
         // 哈希校验：不符则不落盘也不推进基线（损坏字节一旦成为基线会被永久锁定）
         if ((await sha256HexOf(downloaded)) !== change.attachmentHash) {
           report.errors.push(`附件校验失败（哈希不符）：${path}`);
-          return;
+          return false;
         }
         remoteBytes = downloaded;
       } catch (err) {
         report.errors.push(`附件下载失败：${path}（${err instanceof Error ? err.message : String(err)}）`);
-        return;
+        return false;
       }
     } else if (change.content !== undefined) {
       remoteBytes = encodeUtf8(change.content);
     }
+    // 快照和改名后的 upsert 带当前路径：新设备可直接恢复最终目录；
+    // 旧设备则先安全迁移现存字节，再按原有基线决定更新或保留冲突稿。
+    const targetPath = change.path ?? path;
+    if (targetPath !== path) {
+      const target = localFiles.find((f) => f.path === targetPath);
+      if (prev && (target || state.files[targetPath])) {
+        report.errors.push(`路径变更未应用：${path} → ${targetPath}（目标路径已被占用）`);
+        return false;
+      }
+      if (prev && localBytes) {
+        await this.source.writeFile(targetPath, localBytes);
+        await this.source.removeFile(path);
+        state.files[targetPath] = { ...prev, documentId: change.documentId };
+        delete state.files[path];
+      } else {
+        localBytes = target?.bytes ?? null;
+        localHash = localBytes ? await sha256HexOf(localBytes) : null;
+      }
+      path = targetPath;
+      prev = state.files[path];
+    }
     const remoteHash = remoteBytes ? await sha256HexOf(remoteBytes) : null;
-    const carryDocumentId = prev?.documentId && prev.documentId !== path ? { documentId: prev.documentId } : {};
+    const carryDocumentId = change.documentId !== path ? { documentId: change.documentId } : {};
     if (localBytes && remoteHash !== null && localHash === remoteHash) {
       // 内容一致：仅推进版本（若本地此前是待上传的相同内容，冲突就此了结）
       state.files[path] = { hash: localHash, revision: change.revision, ...carryDocumentId };
-      return;
+      return true;
     }
     if (!localBytes || (prev && localHash === prev.hash && !prev.localPending)) {
       // 本地不存在，或与服务器已确认的基线一致 → 应用远端版本
@@ -363,7 +389,7 @@ export class WorkspaceSyncEngine {
         state.files[path] = { hash: remoteHash, revision: change.revision, ...carryDocumentId };
         report.pulled += 1;
       }
-      return;
+      return true;
     }
     // 双方修改 → 保留双方（SYNC-03）：云端版本入副本，本地保持原路径
     if (remoteBytes && remoteHash) {
@@ -379,6 +405,7 @@ export class WorkspaceSyncEngine {
       report.pulled += 1;
       report.conflicts.push({ path, conflictPath });
     }
+    return true;
   }
 
   /** 推送冲突：取回云端当前内容落为副本，本地保持原路径并标记待上传（CR01）。 */
@@ -430,7 +457,8 @@ export class WorkspaceSyncEngine {
   > {
     let cursor = '0';
     let latest: { status: 'deleted' } | { status: 'ok'; bytes: Uint8Array } | { status: 'unavailable' } | null = null;
-    for (let page = 0; page < MAX_PAGES; page++) {
+    // 查找当前版本必须扫到尾部，不能把第 10000 条以前的旧内容配上最新 revision。
+    for (;;) {
       const batch = await this.transport.listChanges(cursor, 200);
       for (const change of batch.changes) {
         if (change.documentId !== documentId) continue;
@@ -457,8 +485,9 @@ export class WorkspaceSyncEngine {
           latest = { status: 'ok', bytes: encodeUtf8(change.content) };
         }
       }
-      cursor = batch.cursor;
       if (!batch.hasMore) break;
+      if (batch.cursor === cursor) return { status: 'unavailable' };
+      cursor = batch.cursor;
     }
     return latest ?? { status: 'unavailable' };
   }

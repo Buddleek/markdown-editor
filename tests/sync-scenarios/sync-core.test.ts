@@ -144,7 +144,18 @@ describe('upsert 路径占用检查（第四轮）', () => {
 
 
 describe('P3：变更日志压缩（合成快照 + 游标夹取）', () => {
-  it('压缩后：头部游标（新客户端）不受影响；落后游标夹取到快照起点', () => {
+  it('路径穿越和私有路径不能进入共享变更日志', () => {
+    const server = new InMemorySyncServer();
+    for (const documentId of ['../escape.md', 'C:/escape.md', '.md-editor/workspace-id', 'folder\\escape.md']) {
+      expect(server.applyOperation(op({ documentId })).status).toBe('rejected');
+      expect(server.revision(documentId)).toBe(0);
+    }
+    server.applyOperation(op({ documentId: 'safe.md', payload: { content: '安全正文' } }));
+    expect(server.applyOperation(op({ documentId: 'safe.md', baseRevision: 1, type: 'rename',
+      payload: { toPath: '../escape.md' } })).status).toBe('rejected');
+    expect(server.path('safe.md')).toBeUndefined();
+  });
+  it('压缩后旧游标均完整重放快照，新游标继续增量拉取', () => {
     const server = new InMemorySyncServer();
     server.applyOperation(op({ documentId: 'd1', payload: { content: 'v1' } }));
     server.applyOperation(op({ documentId: 'd2', payload: { content: 'v1' } }));
@@ -152,18 +163,16 @@ describe('P3：变更日志压缩（合成快照 + 游标夹取）', () => {
     const before = server.listChanges('0', 100);
     expect(before.hasMore).toBe(false);
     const compaction = server.compactLog({ keepEntries: 1 });
-    expect(compaction.trimmed).toBe(1);
+    expect(compaction.trimmed).toBe(2);
     expect(compaction.snapshotEntries).toBe(2); // 两个存活文档
-    expect(server.logLength()).toBe(3); // 快照 2 + 保留 1
+    expect(server.logLength()).toBe(2);
 
-    // 头部游标继续拉取：只有保留段的新内容，无重复
+    // 旧头部与落后游标都必须完整获得快照，不能跳过其中的文档。
     const head = server.listChanges(before.cursor, 100);
+    expect(head.changes.map((c) => c.documentId)).toEqual(['d1', 'd2']);
     server.applyOperation(op({ documentId: 'd3', payload: { content: 'v1' } }));
-    const head2 = server.listChanges(before.cursor, 100);
-    // 夹取边界会重发一个已消费条目（kept d2 的新虚拟下标越过夹取点）；
-    // 客户端按 change.revision <= 基线 跳过，无副作用——只需保证 d1 不再出现
-    expect(head2.changes.map((c) => c.documentId)).toEqual(['d2', 'd2', 'd3']);
-    expect(head2.changes.some((c) => c.documentId === 'd1')).toBe(false);
+    const head2 = server.listChanges(head.cursor, 100);
+    expect(head2.changes.map((c) => c.documentId)).toEqual(['d3']);
 
     // 落后游标（0，小于 logOffset）夹取到窗口起点：拿到合成快照
     const clamped = server.listChanges('0', 100);
@@ -179,7 +188,7 @@ describe('P3：变更日志压缩（合成快照 + 游标夹取）', () => {
     server.applyOperation(op({ documentId: 'dead.md', payload: { content: 'x' } }));
     server.applyOperation(op({ documentId: 'dead.md', baseRevision: 1, type: 'delete', payload: {} }));
     const { trimmed, snapshotEntries } = server.compactLog({ keepEntries: 1 });
-    expect(trimmed).toBe(3);
+    expect(trimmed).toBe(4);
     expect(snapshotEntries).toBe(3); // a.md + bin.png 存活 + dead.md 墓碑
     const page = server.listChanges('0', 100);
     const byId = new Map(page.changes.map((c) => [c.documentId, c]));

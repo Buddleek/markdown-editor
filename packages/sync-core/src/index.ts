@@ -1,3 +1,6 @@
+import { isSafeSyncPath } from './paths.js';
+export { isSafeSyncPath } from './paths.js';
+
 /**
  * 基础同步协议（计划书 6.2 / 6.3）。第一版约束：
  * - 单人多设备；不做实时光标与多人协同；
@@ -56,6 +59,8 @@ export interface SyncServerSnapshot {
 
 export interface ServerChange {
   documentId: string;
+  /** 当前文件路径。快照及改名后的 upsert 不能只携带初始 documentId。 */
+  path?: string;
   revision: number;
   operationId: string | null;
   type: OpType | 'create';
@@ -107,6 +112,13 @@ export class InMemorySyncServer {
   }
 
   applyOperation(op: SyncOperation, meta?: { deviceId?: string }): OpResult {
+    if (!op.operationId || !isSafeSyncPath(op.documentId) ||
+        !Number.isSafeInteger(op.baseRevision) || op.baseRevision < 0 ||
+        !['upsert', 'rename', 'delete'].includes(op.type) ||
+        !op.payload || typeof op.payload !== 'object' ||
+        (op.type === 'rename' && !isSafeSyncPath(op.payload.toPath))) {
+      return { operationId: op.operationId, status: 'rejected', reason: '无效的同步操作或工作区相对路径' };
+    }
     const prior = this.seen.get(op.operationId);
     if (prior) return { ...prior, status: prior.status === 'applied' ? 'duplicate' : prior.status };
 
@@ -203,6 +215,7 @@ export class InMemorySyncServer {
     const revision = this.revisions.get(op.documentId) ?? 0;
     const change: ServerChange = {
       documentId: op.documentId,
+      path: this.currentPathOf(op.documentId),
       revision,
       operationId: op.operationId,
       type: op.type,
@@ -246,8 +259,9 @@ export class InMemorySyncServer {
   }
 
   /**
-   * 压缩变更日志（P3）：日志超过 keepEntries 时丢弃最旧前缀，并在窗口起点
-   * 插入「合成全量快照」——全部存活文档的 upsert + 全部墓碑的 delete。
+   * 压缩变更日志：超过 keepEntries 阈值时，以完整当前快照替换旧日志。
+   * 新窗口从旧日志尾部开始，所有旧游标均从快照起点恢复；不把合成快照
+   * 插入旧游标区间，也不在最新快照后拼接旧操作（可能含过期删除/改名）。
    * 游标落后到压缩点之前的客户端会被夹取到窗口起点，凭快照即可完整重建；
    * 引擎对重放幂等（内容一致只推进版本、本地无修改才覆盖、双方修改保留副本），
    * 快照的 deviceId 留空（不属于任何设备，不会被回声跳过）。
@@ -256,7 +270,7 @@ export class InMemorySyncServer {
   compactLog(options: { keepEntries?: number } = {}): { trimmed: number; snapshotEntries: number } {
     const keep = Math.max(1, options.keepEntries ?? 5000);
     if (this.log.length <= keep) return { trimmed: 0, snapshotEntries: 0 };
-    const drop = this.log.length - keep;
+    const drop = this.log.length;
     const snapshot: ServerChange[] = [];
     for (const [documentId, content] of this.contents) {
       const attachmentHash = content.startsWith(ATTACHMENT_REF_PREFIX)
@@ -264,6 +278,7 @@ export class InMemorySyncServer {
         : undefined;
       snapshot.push({
         documentId,
+        path: this.currentPathOf(documentId),
         revision: this.revisions.get(documentId) ?? 0,
         operationId: null,
         type: 'upsert',
@@ -274,19 +289,21 @@ export class InMemorySyncServer {
     for (const documentId of this.tombstones) {
       snapshot.push({
         documentId,
+        path: this.currentPathOf(documentId),
         revision: this.revisions.get(documentId) ?? 0,
         operationId: null,
         type: 'delete',
         deleted: true,
       });
     }
-    this.log = [...snapshot, ...this.log.slice(drop)];
+    this.log = snapshot;
     this.logOffset += drop;
     const SEEN_CAP = 50_000;
     if (this.seen.size > SEEN_CAP) {
+      const excess = this.seen.size - SEEN_CAP;
       let removed = 0;
       for (const key of this.seen.keys()) {
-        if (removed >= this.seen.size - SEEN_CAP) break;
+        if (removed >= excess) break;
         this.seen.delete(key);
         removed += 1;
       }

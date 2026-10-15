@@ -1,8 +1,12 @@
-import { WorkspaceSyncEngine, SyncHttpClient, sha256HexOf, type SyncFileSource, type SyncReport } from '@md/sync-core';
+import { WorkspaceSyncEngine, SyncHttpClient, isSafeSyncPath, sha256HexOf, type SyncFileSource, type SyncReport } from '@md/sync-core';
 import type { WorkspaceService } from '@md/workspace-core';
 
 /** 把 WorkspaceService 适配为同步引擎的文件源（正文 + 附件全部纳入同步）。 */
 export function workspaceAsSyncSource(ws: WorkspaceService): SyncFileSource {
+  const checkedPath = (path: string): string => {
+    if (!isSafeSyncPath(path)) throw new Error(`拒绝同步无效或应用私有路径：${path}`);
+    return path;
+  };
   return {
     async listFiles() {
       // P3（>5000 条目）：同步用完整列举 listAllFiles（无截断上限）——
@@ -11,16 +15,15 @@ export function workspaceAsSyncSource(ws: WorkspaceService): SyncFileSource {
       const files = await ws.listAllFiles();
       const out: Array<{ path: string; bytes: Uint8Array }> = [];
       for (const file of files) {
-        try {
-          out.push({ path: file.path, bytes: await ws.storage.read(file.path) });
-        } catch {
-          // 文件可能在列举后被删除，跳过
-        }
+        // 任何不完整快照都不能进入删除判定：权限、锁定或临时 I/O 故障
+        // 不能被解释成用户删除。列举后真的删除了文件也留到下一轮重试。
+        out.push({ path: file.path, bytes: await ws.storage.read(file.path) });
       }
       return out;
     },
-    writeFile: (path, bytes) => ws.storage.write(path, bytes).then(() => undefined),
-    removeFile: (path) => ws.storage.remove(path),
+    // 远端服务及其旧日志均是不可信输入，在最后写入边界再次校验。
+    writeFile: async (path, bytes) => { await ws.storage.write(checkedPath(path), bytes); },
+    removeFile: async (path) => { await ws.storage.remove(checkedPath(path)); },
     existingPaths: async () => new Set((await ws.listAllFiles()).map((f) => f.path)),
     readMeta: <T,>(key: string) => ws.metadata.get<T>(key),
     writeMeta: (key: string, value: unknown) => ws.metadata.set(key, value),

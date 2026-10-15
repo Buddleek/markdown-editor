@@ -181,17 +181,22 @@ export class SyncStore {
   // ---------- 附件 GC（P3）：清理不再被任何存活文档引用的附件 ----------
 
   /**
-   * 引用集 = 存活文档 contents 中出现的 `__attachment__:<hash>`。contents 只含
-   * 未墓碑文档（delete 即移除条目），因此无需再查墓碑表。正文里恰好出现该
+   * 引用集 = 存活文档 + 尚可被拉取的历史日志。只看当前文档会让离线客户端
+   * 拉取旧 upsert 时下载到已回收的附件、永远无法推进游标。日志压缩后旧引用
+   * 随之消失，下一次 GC 才能释放这些字节。正文里恰好出现该
    * 前缀的概率极低，且只会导致「多保留」而非误删——GC 的失败方向必须安全。
    */
   private referencedAttachmentHashes(): Set<string> {
     const referenced = new Set<string>();
     const pattern = new RegExp(`${ATTACHMENT_REF_PREFIX}([0-9a-f]{64})`, 'g');
-    for (const [, content] of this.server.serialize().contents) {
+    const snapshot = this.server.serialize();
+    for (const [, content] of snapshot.contents) {
       for (const match of content.matchAll(pattern)) {
         referenced.add(match[1]!);
       }
+    }
+    for (const change of snapshot.log) {
+      if (change.attachmentHash) referenced.add(change.attachmentHash);
     }
     return referenced;
   }

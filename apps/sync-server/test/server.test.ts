@@ -268,7 +268,7 @@ describe('P3 附件 GC 与管理端点', () => {
     return { auth, hash };
   }
 
-  it('删除文档后自动 GC：宽限期外的孤儿附件（记录+文件）被清理', async () => {
+  it('GC 保留可拉取历史的附件，日志压缩释放引用后才回收', async () => {
     const dataDir = await makeDataDir();
     const app = await buildServer({ dataDir });
     const store = (app as unknown as { store: SyncStore }).store;
@@ -282,11 +282,16 @@ describe('P3 附件 GC 与管理端点', () => {
     });
     expect(store.hasAttachment(hash)).toBe(true);
 
-    // 删除文档 → 自动 GC → 附件记录与磁盘文件都被清理
+    // 删除文档后仍有历史 upsert 可被离线设备拉取，不能提前删字节。
     await app.inject({
       method: 'POST', url: '/v1/sync/operations', headers: auth,
       payload: op({ documentId: 'img.png', baseRevision: 1, type: 'delete', payload: {} }),
     });
+    expect(store.hasAttachment(hash)).toBe(true);
+    expect(await readFile(join(dataDir, 'attachments', hash))).toEqual(Buffer.from('将成孤儿的附件'));
+    store.server.compactLog({ keepEntries: 1 });
+    await store.gcAttachments();
+    await store.save();
     expect(store.hasAttachment(hash)).toBe(false);
     await expect(readFile(join(dataDir, 'attachments', hash))).rejects.toThrow();
     const raw = JSON.parse(await readFile(join(dataDir, 'sync-state.json'), 'utf8'));
@@ -393,9 +398,9 @@ describe('P3：日志压缩与存储抽象', () => {
         payload: op({ documentId: 'd' + i, payload: { content: '内容' + i } }) });
     }
     const compact = await app.inject({ method: 'POST', url: '/v1/admin/log/compact', headers: adminAuth, payload: { keepEntries: 1 } });
-    expect(compact.json()).toMatchObject({ trimmed: 4 });
+    expect(compact.json()).toMatchObject({ trimmed: 5 });
     const logLength = (compact.json() as { logLength: number }).logLength;
-    expect(logLength).toBeGreaterThan(1); // 快照 + 保留窗口
+    expect(logLength).toBe(5); // 每个存活文档一份当前快照
     // 落后游标（0）夹取到窗口起点：分页拉完可重建全部存活文档
     const collected: Array<{ documentId: string; content?: string }> = [];
     let cursor = '0';

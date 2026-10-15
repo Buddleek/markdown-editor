@@ -59,6 +59,105 @@ function makeAttachmentTransports(server: InMemorySyncServer) {
   return { attachments, make };
 }
 
+describe('同步恢复与日志重放回归', () => {
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+
+  it('超过一万条日志时冲突副本仍取到当前最新版本', async () => {
+    const server = new InMemorySyncServer();
+    const source = memSource({ 'a.md': '初稿' });
+    const engine = new WorkspaceSyncEngine(source, serverTransport(server, 'a'), 'a');
+    await engine.syncNow();
+    for (let revision = 1; revision <= 10_005; revision++) {
+      server.applyOperation({ operationId: `update-${revision}`, documentId: 'a.md', baseRevision: revision,
+        type: 'upsert', payload: { content: `远端第 ${revision} 稿` }, clientTime: 0 }, { deviceId: 'b' });
+    }
+    source.files.set('a.md', enc.encode('本地独有稿'));
+    const report = await engine.syncNow();
+    expect(report.conflicts).toHaveLength(1);
+    expect(dec.decode(source.files.get(report.conflicts[0].conflictPath))).toBe('远端第 10005 稿');
+  });
+
+  it('附件下载暂时失败后，同一设备下一轮仍能重试该变更', async () => {
+    const server = new InMemorySyncServer();
+    const { make } = makeAttachmentTransports(server);
+    const sourceA = memSource();
+    const bytes = new Uint8Array([0xff, 0x89, 0x00]);
+    sourceA.files.set('assets/a.png', bytes);
+    await new WorkspaceSyncEngine(sourceA, make('a'), 'a').syncNow();
+    const sourceB = memSource();
+    const failed = await new WorkspaceSyncEngine(sourceB, {
+      ...make('b'), downloadAttachment: async () => { throw new Error('暂时断网'); },
+    }, 'b').syncNow();
+    expect(failed.errors).toHaveLength(1);
+    const retried = await new WorkspaceSyncEngine(sourceB, make('b'), 'b').syncNow();
+    expect(retried.errors).toEqual([]);
+    expect(sourceB.files.get('assets/a.png')).toEqual(bytes);
+  });
+
+  it('已经应用的旧删除重放不能删除较新版本', async () => {
+    const source = memSource({ 'a.md': '复活后的新版本' });
+    source.meta.set('sync', { cursor: '0', files: {
+      'a.md': { hash: await sha256HexOf(source.files.get('a.md')!), revision: 3 },
+    } });
+    const report = await new WorkspaceSyncEngine(source, {
+      applyOperation: async () => { throw new Error('不应推送'); },
+      listChanges: async () => ({ cursor: '1', hasMore: false, changes: [{
+        documentId: 'a.md', revision: 2, operationId: null, type: 'delete', deleted: true,
+      }] }),
+    }, 'b').syncNow();
+    expect(report.deleted).toBe(0);
+    expect(dec.decode(source.files.get('a.md'))).toBe('复活后的新版本');
+  });
+
+  it('远端 rename 更新基线，同路径重放不删除文件', async () => {
+    const server = new InMemorySyncServer();
+    server.applyOperation({ operationId: 'create', documentId: 'a.md', baseRevision: 0,
+      type: 'upsert', payload: { content: '原稿' }, clientTime: 0 });
+    const source = memSource();
+    const engine = new WorkspaceSyncEngine(source, serverTransport(server, 'b'), 'b');
+    await engine.syncNow();
+    server.applyOperation({ operationId: 'rename', documentId: 'a.md', baseRevision: 1,
+      type: 'rename', payload: { toPath: 'b.md' }, clientTime: 0 });
+    await engine.syncNow();
+    expect((source.meta.get('sync') as { files: Record<string, { revision: number }> }).files['b.md'].revision).toBe(2);
+    server.compactLog({ keepEntries: 1 });
+    await engine.syncNow();
+    expect(dec.decode(source.files.get('b.md'))).toBe('原稿');
+    source.files.set('b.md', enc.encode('改名后编辑'));
+    const saved = await engine.syncNow();
+    expect(saved.conflicts).toEqual([]);
+    expect(server.content('a.md')).toBe('改名后编辑');
+  });
+
+  it('多轮日志压缩后新设备按当前路径恢复改名文档', async () => {
+    const server = new InMemorySyncServer();
+    server.applyOperation({ operationId: 'create', documentId: 'old.md', baseRevision: 0,
+      type: 'upsert', payload: { content: '最终正文' }, clientTime: 0 });
+    server.applyOperation({ operationId: 'rename', documentId: 'old.md', baseRevision: 1,
+      type: 'rename', payload: { toPath: 'notes/new.md' }, clientTime: 0 });
+    for (let i = 0; i < 3; i++) {
+      server.applyOperation({ operationId: `noise-${i}`, documentId: 'noise.md', baseRevision: i,
+        type: 'upsert', payload: { content: `noise-${i}` }, clientTime: 0 });
+      server.compactLog({ keepEntries: 1 });
+    }
+    const source = memSource();
+    const report = await new WorkspaceSyncEngine(source, serverTransport(server, 'new-device'), 'new-device').syncNow();
+    expect(report.errors).toEqual([]);
+    expect(source.files.has('old.md')).toBe(false);
+    expect(dec.decode(source.files.get('notes/new.md'))).toBe('最终正文');
+  });
+
+  it('文本同步保留 UTF-8 BOM 字节', async () => {
+    const server = new InMemorySyncServer();
+    const sourceA = memSource({ 'bom.md': '\ufeff# 中文\r\n' });
+    await new WorkspaceSyncEngine(sourceA, serverTransport(server, 'a'), 'a').syncNow();
+    const sourceB = memSource();
+    await new WorkspaceSyncEngine(sourceB, serverTransport(server, 'b'), 'b').syncNow();
+    expect(sourceB.files.get('bom.md')).toEqual(sourceA.files.get('bom.md'));
+  });
+});
+
 const OTHER = 'device-other';
 const SELF = 'device-self';
 
