@@ -139,22 +139,8 @@ export function SettingsDialog(props: { onClose: () => void; onConflicts?: (conf
           onChange={(e) => update({ editorLineHeight: Number(e.target.value) || 1.7 })}
         />
       </div>
-      <div className="form-inline">
-        <label htmlFor="default-view">默认视图模式</label>
-        <select
-          id="default-view"
-          value={settings.viewMode}
-          style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
-          onChange={(e) => update({ viewMode: e.target.value as AppSettings['viewMode'] })}
-        >
-          <option value="source">编辑（源码）</option>
-          <option value="live">实时渲染</option>
-          <option value="split">双栏</option>
-          <option value="preview">预览</option>
-        </select>
-      </div>
       <p className="form-hint">
-        设置即时生效并保存在本机浏览器；视图模式在下次打开时作为默认（窄屏仍优先单栏）。
+        设置即时生效并保存在本机浏览器。
         自动保存：停止输入约 1 秒后进行。历史快照：保存时自动记录（每篇上限 30 份），可在「历史」面板恢复。
       </p>
       <hr style={{ border: 'none', borderTop: '1px solid var(--border)', margin: '14px 0' }} />

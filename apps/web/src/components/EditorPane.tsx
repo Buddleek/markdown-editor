@@ -6,11 +6,11 @@ import { indentWithTab } from '@codemirror/commands';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { languages } from '@codemirror/language-data';
 import { oneDark } from '@codemirror/theme-one-dark';
-import { normalizePath, relativeLink, resolveRelativeLink } from '@md/workspace-core';
+import { isMarkdownPath, normalizePath, relativeLink, resolveRelativeLink } from '@md/workspace-core';
 import { renderMarkdown } from '@md/markdown-renderer';
-import { useTheme } from '@md/ui';
+import { useTheme, useToast } from '@md/ui';
 import { useWorkspace } from '../state/workspace.js';
-import { createLivePreview } from '../editor/live-preview.js';
+import { createLivePreview, renderedLinkUrlAt } from '../editor/live-preview.js';
 import { toggleBold, toggleItalic } from '../lib/format.js';
 import { toBlobPart } from '../lib/export.js';
 
@@ -18,9 +18,31 @@ function selectionOf(state: EditorState): SelectionRange {
   return state.selection.main;
 }
 
+/** 已渲染链接的点击导航：内部 md 文档直接打开；工作区其他文件提示；
+ *  外部链接（仅 http(s)/mailto）新窗口；纯锚点与其他 scheme 不导航。 */
+async function openRenderedLink(url: string, path: string, openDoc: (p: string) => Promise<void>, toastError: (msg: string) => void): Promise<void> {
+  let target: string | null = null;
+  try {
+    target = resolveRelativeLink(path, url);
+  } catch {
+    toastError(`非法的相对链接（试图逃出工作区）：${url}`);
+    return;
+  }
+  if (target === null) {
+    if (/^(https?:\/\/|mailto:)/i.test(url.trim())) window.open(url, '_blank', 'noopener,noreferrer');
+    return;
+  }
+  if (!isMarkdownPath(target)) {
+    toastError(`工作区内找不到文件：${target}`);
+    return;
+  }
+  await openDoc(target);
+}
+
 export function EditorPane() {
   const w = useWorkspace();
   const { resolved } = useTheme();
+  const toast = useToast();
   const path = w.activePath!;
   const doc = w.activeDoc!;
   const hostRef = useRef<HTMLDivElement>(null);
@@ -29,9 +51,11 @@ export function EditorPane() {
   const liveCompRef = useRef<Compartment | null>(null);
   const assetUrls = useRef(new Map<string, string>());
 
-  // 实时渲染的资产解析：文档相对路径优先，根相对兜底；URL 缓存去重
+  // 实时渲染的资产解析：文档相对路径优先，根相对兜底；URL 缓存去重。
+  // theme 进配置：变化时重建装饰层（mermaid 图表随主题重渲染，R05）
   const liveConfig = useMemo(
     () => ({
+      theme: resolved,
       resolveAsset: async (src: string): Promise<string | null> => {
         if (!w.activePath) return null;
         let target: string | null = null;
@@ -60,7 +84,7 @@ export function EditorPane() {
       },
       renderFragment: (md: string) => renderMarkdown(md),
     }),
-    [w.activePath, w.ws],
+    [w.activePath, w.ws, resolved],
   );
 
   useEffect(() => {
@@ -136,7 +160,7 @@ export function EditorPane() {
           extensions: [
             ...extensions,
             themeComp.of(resolved === 'dark' ? oneDark : []),
-            liveComp.of(w.viewMode === 'live' ? createLivePreview(liveConfig) : []),
+            liveComp.of(createLivePreview(liveConfig)),
             EditorView.updateListener.of((update) => {
               if (update.docChanged) {
                 const text = update.state.doc.toString();
@@ -151,6 +175,18 @@ export function EditorPane() {
               }
             }),
             EditorView.domEventHandlers({
+              // 已渲染链接的点击导航（mousedown 先于光标定位，此时装饰层
+              // 还未因本次点击进入"源码态"）。源码态返回 null → 正常定位。
+              mousedown: (event, view) => {
+                if (event.button !== 0 || !w.activePath) return false;
+                const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
+                if (pos == null) return false;
+                const url = renderedLinkUrlAt(view.state, pos);
+                if (!url) return false;
+                event.preventDefault();
+                void openRenderedLink(url, w.activePath, w.openDoc, (msg) => toast.show(msg, { kind: 'error' }));
+                return true;
+              },
               paste: (event, view) => {
                 const files = event.clipboardData?.files;
                 if (files && files.length > 0) {
@@ -202,16 +238,16 @@ export function EditorPane() {
     }
   }, [resolved, w.editorViewRef]);
 
-  // 实时渲染开关：仅在"实时"模式下启用装饰层
+  // 实时渲染配置跟随 liveConfig（含主题）：mermaid 图表随主题重渲染（R05）
   useEffect(() => {
     const liveComp = liveCompRef.current;
     const view = w.editorViewRef.current;
     if (liveComp && view) {
       view.dispatch({
-        effects: liveComp.reconfigure(w.viewMode === 'live' ? createLivePreview(liveConfig) : []),
+        effects: liveComp.reconfigure(createLivePreview(liveConfig)),
       });
     }
-  }, [w.viewMode, liveConfig, w.editorViewRef]);
+  }, [liveConfig, w.editorViewRef]);
 
   return <div className="editor-host" ref={hostRef} />;
 }

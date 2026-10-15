@@ -6,7 +6,6 @@ import { Sidebar } from './components/Sidebar.js';
 import { TabBar } from './components/TabBar.js';
 import { Toolbar } from './components/Toolbar.js';
 import { EditorPane } from './components/EditorPane.js';
-import { PreviewPane } from './components/PreviewPane.js';
 import { OutlinePanel } from './components/OutlinePanel.js';
 import { StatusBar } from './components/StatusBar.js';
 import { DeleteConfirm, HistoryDialog, PathDialog, SettingsDialog, suggestNewPath } from './components/dialogs.js';
@@ -73,11 +72,10 @@ export function App() {
         <Toolbar onSettings={() => setDialog({ kind: 'settings' })} onHistory={() => w.activePath && setDialog({ kind: 'history', path: w.activePath })} />
         <TabBar />
         {w.activeDoc && w.activePath ? (
-          <div className={`content mode-${w.viewMode}`}>
+          <div className="content">
             <div className="editor-pane">
               <EditorPane key={`${w.activePath}:${w.editorEpoch}`} />
             </div>
-            <PreviewPane key={`preview-${w.activePath}`} />
             <OutlinePanel />
           </div>
         ) : (

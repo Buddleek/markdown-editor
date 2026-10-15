@@ -1,10 +1,12 @@
 import { syntaxTree } from '@codemirror/language';
 import { EditorState, StateField, type Extension, type Range } from '@codemirror/state';
 import { Decoration, DecorationSet, EditorView, WidgetType } from '@codemirror/view';
+import type { ResolvedTheme } from '@md/ui';
+import { renderMermaid } from '../lib/mermaid.js';
 import { attachPendingImagePlaceholders, neutralizeRemoteImages } from '../lib/remote-images.js';
 
 /**
- * 实时渲染（Typora 风格的"有限即时预览"，计划书 2.3 / NEXT-01）。
+ * 实时渲染（Typora 风格，计划书 2.3 / NEXT-01；2026-10-15 起为唯一编辑视图）。
  *
  * 实现约束（ADR-0001）：这是 CodeMirror 6 的**装饰层**——只隐藏标记、添加样式，
  * 不修改文档，不存在第二份富文本正文模型；撤销/输入法/保存链路全部不受影响。
@@ -17,6 +19,8 @@ export interface LivePreviewConfig {
   resolveAsset: (path: string) => Promise<string | null>;
   /** 渲染 Markdown 片段为消毒 HTML（用于表格块的成品展示）。 */
   renderFragment: (markdown: string) => Promise<string>;
+  /** 当前主题：mermaid 图表按主题缓存/重渲染（R05）。 */
+  theme: ResolvedTheme;
 }
 
 // ---------- 装饰常量 ----------
@@ -122,6 +126,9 @@ class ImageWidget extends WidgetType {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.textContent = '本次加载';
+      // 阻止 mousedown 冒泡到编辑器：否则光标会先移入本块触发"回退源码"，
+      // widget 被卸载，click 永远到不了按钮（与 TaskWidget 的 ignoreEvent 同因）
+      btn.addEventListener('mousedown', (e) => e.stopPropagation());
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
         img.src = this.src;
@@ -147,6 +154,46 @@ class ImageWidget extends WidgetType {
   }
   override ignoreEvent() {
     return false; // 点击 → 光标进入 → 显示源码可编辑
+  }
+}
+
+class MermaidWidget extends WidgetType {
+  constructor(
+    private readonly source: string,
+    private readonly theme: ResolvedTheme,
+  ) {
+    super();
+  }
+  override eq(other: MermaidWidget) {
+    return other.source === this.source && other.theme === this.theme;
+  }
+  override toDOM() {
+    const holder = document.createElement('div');
+    holder.className = 'mermaid-diagram';
+    holder.setAttribute('role', 'img');
+    holder.setAttribute('aria-label', 'Mermaid 图表');
+    holder.setAttribute('data-md-src', this.source); // R05：保留图源供主题重渲染
+    void renderMermaid(this.source, this.theme).then(
+      (svg) => {
+        if (!holder.isConnected) return;
+        holder.innerHTML = svg; // mermaid 自产 SVG（strict 模式已消毒）
+      },
+      () => {
+        if (!holder.isConnected) return;
+        // 渲染失败降级为可读源码 + 错误提示，不阻塞其余内容
+        holder.className = 'mermaid-error';
+        holder.removeAttribute('data-md-src');
+        const label = document.createElement('span');
+        label.textContent = '图表无法渲染（语法错误或不受支持）：';
+        const code = document.createElement('code');
+        code.textContent = this.source;
+        holder.append(label, code);
+      },
+    );
+    return holder;
+  }
+  override ignoreEvent() {
+    return false; // 点击 → 光标进入 → 回退源码编辑
   }
 }
 
@@ -224,7 +271,10 @@ function hideMarkWithSpace(doc: import('@codemirror/state').Text, from: number, 
 
 function lineEndWithBreak(doc: import('@codemirror/state').Text, lineNumber: number): number {
   const line = doc.line(lineNumber);
-  return line.to + (doc.sliceString(line.to, line.to + 1) === '\n' ? 1 : 0);
+  // CM6 约束：文档末尾的换行符不得被块替换覆盖，否则光标会被弹回、
+  // 块又立即回到源码态（R05 围栏在文末时复现）。仅在后面还有内容时吞掉换行。
+  const includeBreak = line.to + 1 < doc.length && doc.sliceString(line.to, line.to + 1) === '\n';
+  return line.to + (includeBreak ? 1 : 0);
 }
 
 function buildDecorations(state: EditorState, config: LivePreviewConfig): DecorationSet {
@@ -243,6 +293,13 @@ function buildDecorations(state: EditorState, config: LivePreviewConfig): Decora
   };
 
   const tree = syntaxTree(state);
+  // 提取图片 alt：定位「以 ( 结尾」的 URL 开括号标记，alt 是它与前一个标记
+  // 之间的内联文本（标记的合并形状随 alt 是否为空而不同）。
+  const imageAltText = (node: { getChildren(name: string): Array<{ from: number; to: number }> }): string => {
+    const marks = node.getChildren('LinkMark');
+    const parenIdx = marks.findIndex((m) => doc.sliceString(m.from, m.to).endsWith('('));
+    return parenIdx > 0 ? doc.sliceString(marks[parenIdx - 1]!.to, marks[parenIdx]!.from) : '';
+  };
   tree.iterate({
     from: 0,
     to: doc.length,
@@ -299,12 +356,13 @@ function buildDecorations(state: EditorState, config: LivePreviewConfig): Decora
       }
 
       // ---- 链接与图片 ----
+      // @lezer/markdown 的 URL 子节点名为 URL；alt 是 '](' 标记之前的内联文本
+      //（无包装节点），按标记序列定位。
       if (name === 'Image') {
         if (isActive(from, to)) return;
-        const srcNode = node.node.getChild('LinkURL');
-        const label = node.node.getChild('LinkLabel');
+        const srcNode = node.node.getChild('URL');
         const src = srcNode ? doc.sliceString(srcNode.from, srcNode.to) : '';
-        const alt = label ? doc.sliceString(label.from, label.to) : '';
+        const alt = imageAltText(node.node);
         const clean = src.replace(/^<|>$/g, '');
         decos.push({ from, to, value: Decoration.replace({ widget: new ImageWidget(clean, alt, config.resolveAsset) }) });
         return false; // 不下钻
@@ -313,7 +371,7 @@ function buildDecorations(state: EditorState, config: LivePreviewConfig): Decora
         if (isActive(from, to)) return;
         decos.push({ from, to, value: LINK_TEXT });
         for (const m of node.node.getChildren('LinkMark')) decos.push({ from: m.from, to: m.to, value: HIDDEN });
-        const url = node.node.getChild('LinkURL');
+        const url = node.node.getChild('URL');
         if (url) decos.push({ from: url.from, to: url.to, value: HIDDEN });
         return;
       }
@@ -360,6 +418,18 @@ function buildDecorations(state: EditorState, config: LivePreviewConfig): Decora
         if (isActive(from, to)) return;
         const first = doc.lineAt(from).number;
         const last = doc.lineAt(Math.max(from, to - 1)).number;
+
+        // mermaid 图表：整块替换为成品图表（懒加载 + strict 消毒，见 lib/mermaid.ts）
+        const info = node.node.getChild('CodeInfo');
+        if (info && doc.sliceString(info.from, info.to).trim().toLowerCase() === 'mermaid') {
+          const inner = last - 1 >= first + 1 ? doc.sliceString(doc.line(first + 1).from, doc.line(last - 1).to) : '';
+          decos.push({
+            from,
+            to: lineEndWithBreak(doc, last),
+            value: Decoration.replace({ block: true, widget: new MermaidWidget(inner, config.theme) }),
+          });
+          return;
+        }
         for (let n = first + 1; n <= last - 1; n++) {
           decos.push({ from: doc.line(n).from, to: doc.line(n).from, value: CODE_LINE });
         }
@@ -393,7 +463,8 @@ function buildDecorations(state: EditorState, config: LivePreviewConfig): Decora
       // ---- 表格（成品展示，点击回到源码）----
       if (name === 'Table') {
         if (isActive(from, to)) return;
-        const end = to + (doc.sliceString(to, to + 1) === '\n' ? 1 : 0);
+        // 同 lineEndWithBreak：文档末尾换行不可被块替换覆盖
+        const end = to + (to + 1 < doc.length && doc.sliceString(to, to + 1) === '\n' ? 1 : 0);
         decos.push({
           from,
           to: end,
@@ -421,7 +492,41 @@ function buildDecorations(state: EditorState, config: LivePreviewConfig): Decora
   return Decoration.set(decos, true);
 }
 
-/** 创建实时渲染扩展（仅在"实时"视图模式下启用）。
+/** 从链接 URL 原文中取出地址：剥 <> 包裹与标题部分（`url "title"` / `<url>` / `'url'`）。 */
+function parseLinkUrl(raw: string): string {
+  let s = raw.trim();
+  if (s.startsWith('<') && s.endsWith('>')) s = s.slice(1, -1).trim();
+  const m = s.match(/^(?:"([^"]*)"|'([^']*)'|\S+)/);
+  return m ? (m[1] ?? m[2] ?? m[0]) : s;
+}
+
+/**
+ * 点击位置若存在「已渲染形态」的链接（该行不在选区内、非图片）则返回其 URL，
+ * 供编辑器 mousedown 做链接导航；源码形态返回 null（走正常光标定位）。
+ * 口径与装饰层的 isActive 一致：行级选区重叠即视为源码态。
+ */
+export function renderedLinkUrlAt(state: EditorState, pos: number): string | null {
+  let node = syntaxTree(state).resolveInner(pos, -1);
+  while (node && node.name !== 'Link' && node.name !== 'AutoLink') {
+    if (!node.parent || node.name === 'Image' || node.name === 'Document') return null;
+    node = node.parent;
+  }
+  const doc = state.doc;
+  const line = doc.lineAt(node.from).number;
+  for (const r of state.selection.ranges) {
+    if (
+      doc.lineAt(Math.min(r.anchor, r.head)).number <= line &&
+      line <= doc.lineAt(Math.max(r.anchor, r.head)).number
+    ) {
+      return null;
+    }
+  }
+  const urlNode = node.node.getChild('URL');
+  if (!urlNode) return null;
+  return parseLinkUrl(doc.sliceString(urlNode.from, urlNode.to));
+}
+
+/** 创建实时渲染扩展（唯一编辑视图的渲染层）。
  *  块级装饰必须经 StateField 提供：插件（ViewPlugin）提供的装饰不允许块级替换。 */
 export function createLivePreview(config: LivePreviewConfig): Extension {
   return StateField.define<DecorationSet>({

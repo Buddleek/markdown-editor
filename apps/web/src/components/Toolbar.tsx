@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { Command, EditorView } from '@codemirror/view';
 import { Button, useTheme, useToast } from '@md/ui';
-import { useWorkspace, type ViewMode } from '../state/workspace.js';
+import { useWorkspace } from '../state/workspace.js';
 import {
   heading1,
   heading2,
@@ -17,13 +17,6 @@ import {
 } from '../lib/format.js';
 import { exportDocHtml, exportDocMarkdown, exportWorkspaceZip } from '../lib/export.js';
 
-const MODES: Array<{ id: ViewMode; label: string }> = [
-  { id: 'source', label: '编辑' },
-  { id: 'live', label: '实时' },
-  { id: 'split', label: '双栏' },
-  { id: 'preview', label: '预览' },
-];
-
 export function Toolbar({ onSettings, onHistory }: { onSettings: () => void; onHistory: () => void }) {
   const w = useWorkspace();
   const { resolved, setMode } = useTheme();
@@ -35,7 +28,7 @@ export function Toolbar({ onSettings, onHistory }: { onSettings: () => void; onH
     if (view) void cmd(view);
   };
 
-  const disabled = w.activeDoc === null || w.viewMode === 'preview';
+  const disabled = w.activeDoc === null;
 
   // CR12：导出前先冲刷未保存内容——自动保存去抖窗口内导出会拿到旧稿；
   // 保存失败时明确取消，绝不把旧数据当成最新备份导出
@@ -58,15 +51,7 @@ export function Toolbar({ onSettings, onHistory }: { onSettings: () => void; onH
   };
 
   return (
-    <div className="toolbar" role="toolbar" aria-label="格式与视图工具栏">
-      <div className="mode-switch" role="group" aria-label="视图模式">
-        {MODES.map((m) => (
-          <button key={m.id} type="button" aria-pressed={w.viewMode === m.id} onClick={() => w.setViewMode(m.id)}>
-            {m.label}
-          </button>
-        ))}
-      </div>
-      <span className="sep" />
+    <div className="toolbar" role="toolbar" aria-label="格式工具栏">
       <button type="button" className="tool-btn" disabled={disabled} aria-label="一级标题" onClick={run(heading1)}>H1</button>
       <button type="button" className="tool-btn" disabled={disabled} aria-label="二级标题" onClick={run(heading2)}>H2</button>
       <button type="button" className="tool-btn" disabled={disabled} aria-label="三级标题" onClick={run(heading3)}>H3</button>

@@ -16,10 +16,7 @@ import { WorkspaceService, basename, type FileInfo, type NewlineKind } from '@md
 import type { StorageProvider } from '@md/storage-contracts';
 import { Button, useToast } from '@md/ui';
 import { createAppWorkspace, canOpenLocalDirectory, openLocalDirectory, reconnectLocalDirectory, type StorageDescription } from '../bootstrap.js';
-import { loadSettings, saveSettings } from '../lib/settings.js';
 import { GFM_DEMO_DOC, WELCOME_DOC } from '../lib/seed.js';
-
-export type ViewMode = 'source' | 'live' | 'split' | 'preview';
 
 /** 每个打开文档的运行时状态：编码/换行元信息 + 保存队列。 */
 export interface OpenDoc {
@@ -71,8 +68,6 @@ interface WorkspaceContextValue {
   getSession: (path: string) => EditorSession | null;
   setActive: (path: string) => void;
 
-  viewMode: ViewMode;
-  setViewMode: (m: ViewMode) => void;
   outlineOpen: boolean;
   setOutlineOpen: (v: boolean) => void;
 
@@ -126,11 +121,6 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [files, setFiles] = useState<FileInfo[]>([]);
   const [tabs, setTabs] = useState<string[]>([]);
   const [activePath, setActivePath] = useState<string | null>(null);
-  const [viewMode, setViewModeState] = useState<ViewMode>(() => {
-    // 窄屏默认单栏源码（移动布局），否则用持久化偏好
-    if (typeof matchMedia !== 'undefined' && matchMedia('(max-width: 760px)').matches) return 'source';
-    return loadSettings().viewMode;
-  });
   const [outlineOpen, setOutlineOpen] = useState(true);
   const [editorEpoch, setEditorEpoch] = useState(0);
   /** 会话重建代次：非活动文档的会话被替换时通知 TabBar 等订阅者重取会话 */
@@ -405,11 +395,6 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const setActive = useCallback((path: string) => setActivePath(path), []);
 
-  const setViewMode = useCallback((m: ViewMode) => {
-    setViewModeState(m);
-    saveSettings({ viewMode: m });
-  }, []);
-
   const saveActiveNow = useCallback(() => {
     if (!activePath) return;
     const doc = openDocs.current.get(activePath);
@@ -634,8 +619,6 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       isSessionOpen,
       getSession,
       setActive,
-      viewMode,
-      setViewMode,
       outlineOpen,
       setOutlineOpen,
       editorEpoch,
@@ -654,7 +637,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     };
   }, [
     app, canOpenLocal, toast, files, refreshFiles, tabs, activePath, activeDoc, openDoc, closeTab, discardTab,
-    saveAndFlush, flushAllOpen, isSessionOpen, getSession, setActive, viewMode, outlineOpen, editorEpoch, sessionRev,
+    saveAndFlush, flushAllOpen, isSessionOpen, getSession, setActive, outlineOpen, editorEpoch, sessionRev,
     selection, saveActiveNow, replaceActiveSession, updateDocMeta, reconcileOpenDocs, resolveExternalConflict,
     promptExternalConflict, loadDiskVersion,
   ]);

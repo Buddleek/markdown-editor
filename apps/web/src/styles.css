@@ -59,19 +59,12 @@ button { font-family: inherit; }
 }
 .main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 .content { flex: 1; display: flex; min-height: 0; }
-.content.mode-split .editor-pane { border-right: 1px solid var(--border); }
-.content.mode-source .preview-pane, .content.mode-preview .editor-pane { display: none; }
-.editor-pane { flex: 1 1 50%; min-width: 0; display: flex; flex-direction: column; }
-.preview-pane { flex: 1 1 50%; min-width: 0; overflow: hidden; display: flex; flex-direction: column; }
+.editor-pane { flex: 1 1 100%; min-width: 0; display: flex; flex-direction: column; }
 
 @media (max-width: 760px) {
   .sidebar { width: 220px; min-width: 160px; }
   .content { flex-direction: column; }
-  .content.mode-split .preview-pane { display: none; }
-  .content.mode-split .editor-pane { border-right: none; }
 }
-.content.mode-live .preview-pane { display: none; }
-.content.mode-live .editor-pane { flex: 1 1 100%; }
 
 /* ===== 侧栏 ===== */
 .side-tabs { display: flex; border-bottom: 1px solid var(--border); }
@@ -132,9 +125,6 @@ button { font-family: inherit; }
 /* ===== 工具栏 ===== */
 .toolbar { display: flex; align-items: center; gap: 3px; padding: 4px 8px; background: var(--panel); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
 .toolbar .sep { width: 1px; height: 18px; background: var(--border); margin: 0 4px; }
-.mode-switch { display: flex; border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
-.mode-switch button { border: none; background: none; padding: 5px 10px; cursor: pointer; color: var(--text-dim); font-size: 12.5px; }
-.mode-switch button[aria-pressed='true'] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 
 /* ===== 按钮 ===== */
 .btn {
@@ -159,7 +149,7 @@ button { font-family: inherit; }
 .editor-host .cm-editor { height: 100%; font-size: var(--editor-font-size); background: transparent; }
 .editor-host .cm-scroller {
   font-family: var(--font); line-height: var(--editor-line-height);
-  max-width: 860px; margin: 0 auto; padding: 12px 8px 40vh;
+  max-width: 860px; margin: 0 auto; padding: 16px 8px 40vh;
 }
 .cm-editor.cm-focused { outline: none; }
 .cm-gutters { background: transparent !important; border-right: 1px solid var(--border) !important; }
@@ -237,38 +227,6 @@ button { font-family: inherit; }
 .cm-md-table th, .cm-md-table td { border: 1px solid var(--border); padding: 5px 12px; }
 .cm-md-table th { background: var(--panel-alt); }
 .cm-md-table input[type='checkbox'] { accent-color: var(--accent); }
-
-/* 实时模式下 CodeMirror 行距与版心更接近成稿观感 */
-.content.mode-live .cm-scroller { padding-top: 16px; }
-
-/* ===== 预览 ===== */
-.preview-scroll { flex: 1; overflow: auto; }
-.preview-body {
-  max-width: 860px; margin: 0 auto; padding: 12px 20px 40vh;
-  line-height: var(--editor-line-height); font-size: var(--editor-font-size);
-  overflow-wrap: break-word;
-}
-.preview-body h1, .preview-body h2 { border-bottom: 1px solid var(--border); padding-bottom: 0.25em; }
-.preview-body h1, .preview-body h2, .preview-body h3, .preview-body h4, .preview-body h5, .preview-body h6 { margin: 1.2em 0 0.5em; line-height: 1.35; }
-.preview-body p { margin: 0.6em 0; }
-.preview-body code { background: var(--code-bg); border-radius: 4px; padding: 0.15em 0.4em; font-family: var(--mono); font-size: 0.88em; }
-.preview-body pre { background: var(--code-bg); border-radius: var(--radius); padding: 12px 14px; overflow: auto; }
-.preview-body pre code { background: none; padding: 0; }
-.preview-body blockquote { border-left: 3px solid var(--accent); margin: 0.8em 0; padding: 0.1em 1em; color: var(--text-dim); background: color-mix(in srgb, var(--accent) 5%, transparent); border-radius: 0 6px 6px 0; }
-.preview-body table { border-collapse: collapse; margin: 1em 0; display: block; overflow-x: auto; max-width: 100%; }
-.preview-body th, .preview-body td { border: 1px solid var(--border); padding: 6px 12px; }
-.preview-body th { background: var(--panel-alt); }
-.preview-body img { max-width: 100%; border-radius: 6px; }
-.preview-body hr { border: none; border-top: 1px solid var(--border); margin: 1.5em 0; }
-.preview-body a { color: var(--accent); }
-.preview-body input[type='checkbox'] { accent-color: var(--accent); }
-.preview-body .img-blocked {
-  display: inline-flex; align-items: center; gap: 6px; margin: 2px 0; padding: 4px 10px;
-  background: var(--panel-alt); border: 1px dashed var(--border); border-radius: 6px;
-  color: var(--text-dim); font-size: 12.5px;
-}
-.preview-body .img-blocked button { border: none; background: var(--accent-soft); color: var(--accent); border-radius: 5px; padding: 2px 8px; cursor: pointer; }
-.preview-anchor { scroll-margin-top: 12px; }
 
 /* ===== 公式（KaTeX）与图表（Mermaid） ===== */
 .katex-display { overflow-x: auto; overflow-y: hidden; padding: 4px 0; }

@@ -14,15 +14,13 @@ export function OutlinePanel() {
 
   if (!w.outlineOpen || !doc) return null;
 
-  const goto = (line: number, index: number) => {
+  const goto = (line: number) => {
     const view = w.editorViewRef.current;
-    if (view && w.viewMode !== 'preview') {
+    if (view) {
       const lineObj = view.state.doc.line(line + 1);
       view.dispatch({ selection: { anchor: lineObj.from }, scrollIntoView: true });
       view.focus();
     }
-    const heading = document.querySelector(`[data-outline-index="${index}"]`);
-    heading?.scrollIntoView({ block: 'start', behavior: 'smooth' });
   };
 
   return (
@@ -37,7 +35,7 @@ export function OutlinePanel() {
             className="outline-item"
             style={{ paddingLeft: 8 + (item.level - 1) * 12, fontWeight: item.level <= 2 ? 600 : 400 }}
             title={item.text}
-            onClick={() => goto(item.line, index)}
+            onClick={() => goto(item.line)}
           >
             {item.text}
           </button>
