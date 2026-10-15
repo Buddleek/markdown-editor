@@ -150,23 +150,26 @@ function SearchTab() {
   const [results, setResults] = useState<Awaited<ReturnType<WorkspaceSearcher['search']>>>([]);
   const [searching, setSearching] = useState(false);
 
+  // 检索器跨文件变更保持同一实例（SEARCH-02 增量索引在实例内维护，
+  // 重建即失缓存）；仅在存储实例变化（切换工作区）时重建。
+  // 增量 deps：每次搜索只列元数据，重读 mtime/size 变化的文件——
+  // 万篇规模不再「每次搜索读全部文档」。
   const searcher = useMemo(
     () =>
       new WorkspaceSearcher({
-        loadDocuments: async () => {
-          const docs = [];
-          for (const f of w.files) {
-            if (!f.isMarkdown) continue;
-            try {
-              docs.push({ path: f.path, text: (await w.ws.readDocument(f.path)).text });
-            } catch {
-              // 文件可能已被外部删除，跳过
-            }
-          }
-          return docs;
+        listEntries: async () => {
+          const files = await w.ws.listFiles();
+          return files
+            .filter((f) => f.isMarkdown)
+            .map((f) => ({ path: f.path, mtimeMs: f.mtimeMs, size: f.size }));
+        },
+        readDocument: async (path) => {
+          const doc = await w.ws.readDocument(path);
+          return { text: doc.text, mtimeMs: doc.mtimeMs, size: doc.size };
         },
       }),
-    [w.files, w.ws],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [w.ws],
   );
 
   useEffect(() => {

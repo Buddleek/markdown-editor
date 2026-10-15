@@ -167,3 +167,113 @@ describe('第四轮：幻影标题与 raw 标题（与预览编号口径一致�
     expect(buildOutline('> <h2>引用内</h2>\n\n# 真标题').map((i) => i.text)).toEqual(['真标题']);
   });
 });
+
+describe('WorkspaceSearcher 增量索引（SEARCH-02）', () => {
+  /** 可变工作区模拟：entries 元数据 + 按需读取，记录读取次数。 */
+  function makeWorkspace(initial: Record<string, { text: string; mtimeMs: number }>) {
+    const docs = new Map(Object.entries(initial).map(([path, d]) => [path, { ...d, size: d.text.length }]));
+    let reads = 0;
+    const searcher = new WorkspaceSearcher({
+      listEntries: async () => [...docs].map(([path, d]) => ({ path, mtimeMs: d.mtimeMs, size: d.size })),
+      readDocument: async (path) => {
+        reads += 1;
+        const d = docs.get(path);
+        if (!d) throw new Error('文件不存在');
+        return { text: d.text, mtimeMs: d.mtimeMs, size: d.size };
+      },
+    });
+    return { docs, searcher, reads: () => reads };
+  }
+
+  it('首次搜索建立索引，未变更文件不重读；删除的文件从结果消失', async () => {
+    const ws = makeWorkspace({
+      'notes/a.md': { text: '增量索引说明', mtimeMs: 1 },
+      'notes/b.md': { text: '无关内容', mtimeMs: 1 },
+    });
+    const first = await ws.searcher.search('索引');
+    expect(first.map((h) => h.path)).toEqual(['notes/a.md']);
+    const readsAfterFirst = ws.reads();
+    expect(readsAfterFirst).toBe(2);
+
+    // 未变更：第二次搜索零读取
+    await ws.searcher.search('索引');
+    await ws.searcher.search('增量');
+    expect(ws.reads()).toBe(readsAfterFirst);
+
+    // 删除 a.md 后结果为空
+    ws.docs.delete('notes/a.md');
+    expect(await ws.searcher.search('索引')).toEqual([]);
+  });
+
+  it('mtime 或 size 变化触发重读，新文本可搜、旧文本不可搜', async () => {
+    const ws = makeWorkspace({ 'notes/a.md': { text: '旧版本内容', mtimeMs: 1 } });
+    await ws.searcher.search('旧版本');
+    expect((await ws.searcher.search('新版本')).length).toBe(0);
+
+    ws.docs.set('notes/a.md', { text: '新版本内容', mtimeMs: 2, size: 15 });
+    const hits = await ws.searcher.search('新版本');
+    expect(hits.map((h) => h.path)).toEqual(['notes/a.md']);
+    expect(await ws.searcher.search('旧版本')).toEqual([]);
+
+    // 仅 size 变化（mtime 相同）也触发重读
+    ws.docs.set('notes/a.md', { text: '新版本内容加长', mtimeMs: 2, size: 21 });
+    expect((await ws.searcher.search('加长')).length).toBe(1);
+
+    // 新增文件即搜即得
+    ws.docs.set('notes/b.md', { text: '另一篇提到新版本', mtimeMs: 3, size: 24 });
+    expect((await ws.searcher.search('新版本')).map((h) => h.path).sort()).toEqual(['notes/a.md', 'notes/b.md']);
+  });
+
+  it('行为契约与扫描式一致：文件名优先、子串匹配、短查询可用', async () => {
+    const ws = makeWorkspace({
+      'notes/检索设计.md': { text: '正文不含关键词', mtimeMs: 1 },
+      'notes/other.md': { text: '检索是关键能力，检索决定体验', mtimeMs: 1 },
+    });
+    const hits = await ws.searcher.search('检索');
+    expect(hits[0]?.path).toBe('notes/检索设计.md');
+    expect(hits[0]?.filenameMatch).toBe(true);
+    const body = hits.find((h) => h.path === 'notes/other.md');
+    expect(body?.hits).toHaveLength(2); // 两处「检索」都被行级命中
+    // 单字查询（门禁对任意长度都成立）
+    expect((await ws.searcher.search('决')).map((h) => h.path)).toEqual(['notes/other.md']);
+  });
+
+  it('万篇规模：冷启动建索引 + 热查询在预算内，且增量搜索只重读变更', async () => {
+    const N = 10_000;
+    const docs = new Map<string, { text: string; mtimeMs: number; size: number }>();
+    for (let i = 0; i < N; i++) {
+      const text = `# 文档 ${i}\n\n这是第 ${i} 篇文档的正文，包含一些常见中文词与 english words ${i}。\n`;
+      docs.set(`notes/doc-${String(i).padStart(5, '0')}.md`, { text, mtimeMs: 1000 + i, size: text.length });
+    }
+    let reads = 0;
+    const searcher = new WorkspaceSearcher({
+      listEntries: async () => [...docs].map(([path, d]) => ({ path, mtimeMs: d.mtimeMs, size: d.size })),
+      readDocument: async (path) => {
+        reads += 1;
+        const d = docs.get(path)!;
+        return { text: d.text, mtimeMs: d.mtimeMs, size: d.size };
+      },
+    });
+
+    const coldStart = Date.now();
+    const first = await searcher.search('不存在的查询词');
+    const coldMs = Date.now() - coldStart;
+    expect(first).toEqual([]);
+    expect(reads).toBe(N); // 首次全量入索引
+
+    const warmStart = Date.now();
+    const hit = await searcher.search('第 4242 篇文档');
+    const warmMs = Date.now() - warmStart;
+    expect(hit.map((h) => h.path)).toEqual(['notes/doc-04242.md']);
+    expect(reads).toBe(N); // 热查询零读取
+    // 宽松预算（CI 波动余量）：冷启动 < 5s，热查询 < 1s
+    expect(coldMs).toBeLessThan(5000);
+    expect(warmMs).toBeLessThan(1000);
+
+    // 修改一篇 → 下次搜索只重读这一篇
+    docs.set('notes/doc-00007.md', { text: '改写后的正文包含新版本标志', mtimeMs: 99_999, size: 28 });
+    const updated = await searcher.search('新版本标志');
+    expect(updated.map((h) => h.path)).toEqual(['notes/doc-00007.md']);
+    expect(reads).toBe(N + 1);
+  });
+});

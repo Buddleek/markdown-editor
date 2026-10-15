@@ -229,28 +229,104 @@ export interface WorkspaceHit {
 }
 
 export interface WorkspaceSearchDeps {
-  /** 返回 path → 正文（应为排除 .md-editor 之后的文档集合） */
-  loadDocuments: () => Promise<Array<{ path: string; text: string }>>;
+  /** 全量拉取（旧接口，任何环境可用）：返回 path → 正文（应为排除 .md-editor 之后的文档集合）。
+   *  每次搜索都会重新调用——万篇规模请改用下面的增量接口。 */
+  loadDocuments?: () => Promise<Array<{ path: string; text: string }>>;
+  /**
+   * 增量索引（SEARCH-02，推荐）：元数据列举。与 readDocument 一起提供时，
+   * 检索器维护 mtime/size 校验的内容缓存，每次搜索只重读变更的文件。
+   */
+  listEntries?: () => Promise<Array<{ path: string; mtimeMs: number; size: number }>>;
+  /** 增量索引：读取单个文档（正文 + 校验元数据，供下次比对）。 */
+  readDocument?: (path: string) => Promise<{ text: string; mtimeMs: number; size: number }>;
+}
+
+interface CachedDocument {
+  path: string;
+  text: string;
+  /** 全文小写折叠副本：查询门禁用原生 indexOf 一次跳过无命中文档，避免逐行折叠分配 */
+  lowerText: string;
+  mtimeMs: number;
+  size: number;
 }
 
 /**
- * 工作区扫描式检索（MVP 数量级内可用；1 万篇规模与增量索引属 SEARCH-02，
- * 届时替换为独立索引实现，接口保持不变）。
+ * 工作区检索（SEARCH-02：1 万篇规模可用，对外接口不变）。
+ *
+ * 两层加速：
+ * 1. **增量内容缓存**——提供 listEntries + readDocument 时，每次搜索先列元数据，
+ *    仅 mtime/size 变化或新增的文件重新读取，消失的文件从索引移除
+ *    （万篇规模从「万次 IO/搜索」降为「变更数次 IO/搜索」）；
+ * 2. **折叠全文门禁**——文档缓存一份小写折叠副本，查询先对整篇做原生
+ *    `indexOf`，不含查询的文档直接跳过逐行扫描（不再为每个未命中文档
+ *    折叠全部分行）。
+ *
+ * 行为契约与旧扫描式实现逐字一致：中文子串匹配、大小写折叠、文件名命中
+ * 优先且不再搜正文、zh-Hans-CN 路径排序、maxFiles/maxHitsPerFile 上限。
  */
 export class WorkspaceSearcher {
-  constructor(private readonly deps: WorkspaceSearchDeps) {}
+  private cache = new Map<string, CachedDocument>();
+
+  constructor(private readonly deps: WorkspaceSearchDeps) {
+    if (!deps.loadDocuments && !(deps.listEntries && deps.readDocument)) {
+      throw new Error('WorkspaceSearcher 需要提供 loadDocuments 或同时提供 listEntries 与 readDocument');
+    }
+  }
+
+  /** 增量同步缓存：元数据比对驱动，读取失败（如已被删除）按移除处理，
+   *  元数据列举失败沿用现有缓存（检索宁可旧、不可不可用）。 */
+  private async syncCache(): Promise<void> {
+    const { listEntries, readDocument } = this.deps;
+    if (!listEntries || !readDocument) return;
+    let entries: Array<{ path: string; mtimeMs: number; size: number }>;
+    try {
+      entries = await listEntries();
+    } catch {
+      return;
+    }
+    const seen = new Set<string>();
+    for (const entry of entries) {
+      seen.add(entry.path);
+      const cached = this.cache.get(entry.path);
+      if (cached && cached.mtimeMs === entry.mtimeMs && cached.size === entry.size) continue;
+      try {
+        const doc = await readDocument(entry.path);
+        this.cache.set(entry.path, {
+          path: entry.path,
+          text: doc.text,
+          lowerText: doc.text.toLowerCase(),
+          mtimeMs: doc.mtimeMs,
+          size: doc.size,
+        });
+      } catch {
+        this.cache.delete(entry.path);
+      }
+    }
+    for (const path of this.cache.keys()) {
+      if (!seen.has(path)) this.cache.delete(path);
+    }
+  }
 
   async search(query: string, opts: { maxFiles?: number; maxHitsPerFile?: number } = {}): Promise<WorkspaceHit[]> {
     const q = query.trim();
     if (!q) return [];
-    const docs = await this.deps.loadDocuments();
+    if (this.deps.listEntries && this.deps.readDocument) {
+      await this.syncCache();
+    } else {
+      const docs = await this.deps.loadDocuments!();
+      this.cache = new Map(
+        docs.map((d) => [d.path, { path: d.path, text: d.text, lowerText: d.text.toLowerCase(), mtimeMs: 0, size: 0 }]),
+      );
+    }
     const maxFiles = opts.maxFiles ?? 300;
     const maxHits = opts.maxHitsPerFile ?? 5;
     const ql = q.toLowerCase();
     const out: WorkspaceHit[] = [];
-    for (const doc of docs) {
+    for (const doc of this.cache.values()) {
       if (out.length >= maxFiles) break;
       const filenameMatch = doc.path.toLowerCase().includes(ql);
+      // 门禁：文件名未命中且折叠全文不含查询 → 行级也必无命中，跳过逐行扫描
+      if (!filenameMatch && !doc.lowerText.includes(ql)) continue;
       const hits = filenameMatch ? [] : searchInDocument(doc.text, q, { maxHits });
       if (filenameMatch || hits.length > 0) {
         out.push({ path: doc.path, filenameMatch, hits: hits.slice(0, maxHits) });
