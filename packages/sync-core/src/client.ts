@@ -26,7 +26,9 @@ export class SyncHttpClient {
   constructor(
     private readonly baseUrl: string,
     private token: string | null,
-    private readonly fetchImpl: typeof fetch = fetch,
+    // 浏览器的 fetch 对 this 敏感（经实例字段调用会抛 Illegal invocation），
+    // 必须绑定到全局对象；Node/undici 的 fetch 则不敏感
+    private readonly fetchImpl: typeof fetch = fetch.bind(globalThis),
   ) {}
 
   private async request<T>(
