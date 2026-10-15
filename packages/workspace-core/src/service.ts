@@ -160,9 +160,11 @@ export class WorkspaceService {
    * 时无上限；否则退回 list()（未截断即完整）。过滤与排序口径与 listFiles 一致。
    */
   async listAllFiles(): Promise<FileInfo[]> {
-    const storage = this.storage as StorageProvider & { listAll?: () => Promise<StatInfo[]> };
-    const stats = storage.listAll ? await storage.listAll() : await this.storage.list();
-    return this.toFileInfos(stats);
+    return this.toFileInfos(await this.listAllStats());
+  }
+
+  private listAllStats(): Promise<StatInfo[]> {
+    return this.storage.listAll ? this.storage.listAll() : this.storage.list();
   }
 
   private async toFileInfos(stats: StatInfo[]): Promise<FileInfo[]> {
@@ -188,7 +190,7 @@ export class WorkspaceService {
   /** 存在性判断按大小写不敏感口径（与 uniquePath 一致，防大小写变体覆盖）。 */
   async exists(path: string): Promise<boolean> {
     const normalized = normalizePath(path).toLowerCase();
-    const stats = await this.storage.list();
+    const stats = await this.listAllStats();
     return stats.some((s) => s.path.toLowerCase() === normalized || s.path.toLowerCase().startsWith(`${normalized}/`));
   }
 
@@ -214,7 +216,7 @@ export class WorkspaceService {
   /** 无 readWithStat 的存储：读取前后核对版本，不一致重试（最多 3 次）。 */
   private async readWithStatFallback(path: string): Promise<{ bytes: Uint8Array; mtimeMs: number; size: number }> {
     const statOf = async (): Promise<number | undefined> => {
-      const stats = await this.storage.list();
+      const stats = await this.listAllStats();
       return stats.find((s) => s.path === path)?.mtimeMs;
     };
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -225,9 +227,8 @@ export class WorkspaceService {
         return { bytes, mtimeMs: after, size: bytes.byteLength };
       }
     }
-    const bytes = await this.storage.read(path);
-    const stats = await this.storage.list();
-    return { bytes, mtimeMs: stats.find((s) => s.path === path)?.mtimeMs ?? Date.now(), size: bytes.byteLength };
+    // 重试耗尽仍不能拼接不同观察中的正文和版本，否则会绕过保存冲突保护。
+    throw new ExternalChangeError(path);
   }
 
   async writeDocument(
@@ -265,7 +266,7 @@ export class WorkspaceService {
     const caseOnly = src.toLowerCase() === dst.toLowerCase();
     if (!caseOnly && (await this.exists(dst))) throw new Error(`目标已存在：${dst}`);
 
-    const all = await this.listFiles();
+    const all = await this.listAllFiles();
     if (caseOnly && all.some((f) => f.path === dst || f.path.startsWith(`${dst}/`))) {
       throw new Error(`目标已存在：${dst}`);
     }
@@ -331,9 +332,8 @@ export class WorkspaceService {
       bytes,
       deletedAt: Date.now(),
     };
-    const trash = [...(await this.listTrash())];
-    trash.unshift(entry);
-    await this.metadata.set('trash', trash.slice(0, MAX_TRASH_ENTRIES));
+    await this.updateMetadata<TrashEntry[]>('trash', (trash = []) =>
+      [entry, ...trash].slice(0, MAX_TRASH_ENTRIES));
     await this.storage.remove(normalized);
     await this.rewriteRecents((p) => (p === normalized ? '' : p));
     return entry;
@@ -348,10 +348,10 @@ export class WorkspaceService {
     const trash = [...(await this.listTrash())];
     const entry = trash.find((t) => t.id === id);
     if (!entry) throw new Error('回收站中找不到该条目');
-    const existing = (await this.listFiles()).map((f) => f.path);
+    const existing = (await this.listAllFiles()).map((f) => f.path);
     const target = uniquePath(existing, entry.path);
     await this.storage.write(target, entry.bytes);
-    await this.metadata.set('trash', trash.filter((t) => t.id !== id));
+    await this.updateMetadata<TrashEntry[]>('trash', (latest = []) => latest.filter((t) => t.id !== id));
     return target;
   }
 
@@ -375,9 +375,8 @@ export class WorkspaceService {
       text,
       contentHash: await sha256Hex(text),
     };
-    const revs = [...(await this.listRevisions(normalized))];
-    revs.unshift(revision);
-    await this.metadata.set(revKey(normalized), revs.slice(0, MAX_REVISIONS_PER_DOC));
+    await this.updateMetadata<Revision[]>(revKey(normalized), (revs = []) =>
+      [revision, ...revs].slice(0, MAX_REVISIONS_PER_DOC));
     return revision;
   }
 
@@ -425,20 +424,25 @@ export class WorkspaceService {
   }
 
   async pushRecent(path: string): Promise<void> {
-    const current = await this.getRecent();
-    const next = [path, ...current.filter((p) => p !== path)].slice(0, 12);
-    await this.metadata.set('recent', next);
+    await this.updateMetadata<string[]>('recent', (current = []) =>
+      [path, ...current.filter((p) => p !== path)].slice(0, 12));
   }
 
   /** 重命名/删除时同步修正最近列表与回收站路径引用。 */
   private async rewriteRecents(map: (p: string) => string): Promise<void> {
-    const current = await this.getRecent();
-    const next: string[] = [];
-    for (const p of current) {
-      const mapped = map(p);
-      if (mapped && !next.includes(mapped)) next.push(mapped);
-    }
-    await this.metadata.set('recent', next.slice(0, 12));
+    await this.updateMetadata<string[]>('recent', (current = []) => {
+      const next: string[] = [];
+      for (const p of current) {
+        const mapped = map(p);
+        if (mapped && !next.includes(mapped)) next.push(mapped);
+      }
+      return next.slice(0, 12);
+    });
+  }
+
+  private async updateMetadata<T>(key: string, mutate: (current: T | undefined) => T): Promise<void> {
+    if (this.metadata.update) return this.metadata.update(key, mutate);
+    await this.metadata.set(key, mutate(await this.metadata.get<T>(key)));
   }
 
   // ---------- 批量 ----------
@@ -456,7 +460,7 @@ export class WorkspaceService {
       path: f.name.split(/[\\/]/).pop() ?? '未命名',
       bytes: f.bytes,
     }));
-    const existing = new Set((await this.listFiles()).map((f) => f.path));
+    const existing = new Set((await this.listAllFiles()).map((f) => f.path));
     const written: string[] = [];
     for (const entry of entries) {
       const desired = targetDir ? joinPath(targetDir, entry.path) : entry.path;
@@ -476,7 +480,7 @@ export class WorkspaceService {
    * 非法路径（穿越/绝对路径）抛出 InvalidPathError。
    */
   async importEntries(entries: Array<{ path: string; bytes: Uint8Array }>): Promise<string[]> {
-    const existing = new Set((await this.listFiles()).map((f) => f.path));
+    const existing = new Set((await this.listAllFiles()).map((f) => f.path));
     const mapping = new Map<string, string>();
     for (const entry of entries) {
       const source = normalizePath(entry.path);
@@ -511,7 +515,7 @@ export class WorkspaceService {
 
   /** 全量读取（导出工作区包用），包含 .md-editor 清单但不包含应用私有元数据。 */
   async readAllFiles(): Promise<Map<string, Uint8Array>> {
-    const stats = await this.storage.list();
+    const stats = await this.listAllStats();
     const out = new Map<string, Uint8Array>();
     for (const s of stats) {
       if (s.kind !== 'file') continue;

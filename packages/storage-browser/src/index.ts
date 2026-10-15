@@ -164,6 +164,21 @@ export class IndexedDbMetadata implements MetadataStore {
     await (await this.dbPromise).put('meta', value, key);
   }
 
+  async update<T>(key: string, mutate: (current: T | undefined) => T): Promise<void> {
+    const tx = (await this.dbPromise).transaction('meta', 'readwrite');
+    // tx.done 可能在更新函数抛错后拒绝，提前接住并仍将原错误返回调用方。
+    const done = tx.done;
+    void done.catch(() => undefined);
+    try {
+      const current = await tx.store.get(key) as T | undefined;
+      await tx.store.put(mutate(current), key);
+      await done;
+    } catch (err) {
+      try { tx.abort(); } catch { /* 已完成的事务无需再 abort */ }
+      throw err;
+    }
+  }
+
   async delete(key: string): Promise<void> {
     await (await this.dbPromise).delete('meta', key);
   }

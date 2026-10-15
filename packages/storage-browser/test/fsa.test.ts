@@ -1,6 +1,7 @@
 // @vitest-environment node
 import 'fake-indexeddb/auto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { WorkspaceService } from '@md/workspace-core';
 import {
   ensureWorkspaceId,
   FileSystemAccessStorage,
@@ -153,6 +154,59 @@ describe('FileSystemAccessStorage（可授权目录，计划书 1.3/5.4）', () 
 });
 
 describe('OpfsMetadata（OPFS 私有 KV，注入根句柄测试）', () => {
+  it('无 Web Locks 环境也串行化同进程多个实例，失败后锁仍可用', async () => {
+    vi.stubGlobal('navigator', {});
+    try {
+      const { root } = mockRoot();
+      const a = new OpfsMetadata('ws-fallback', Promise.resolve(root));
+      const b = new OpfsMetadata('ws-fallback', Promise.resolve(root));
+      await Promise.all([a.set('a', 1), b.set('b', 2)]);
+      await expect(a.update('a', () => { throw new Error('更新失败'); })).rejects.toThrow('更新失败');
+      await b.set('c', 3);
+      expect((await a.keys()).sort()).toEqual(['a', 'b', 'c']);
+      expect(await a.get('a')).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('两个工作区实例同时删除不同文件，回收站同时保留两份可恢复正文', async () => {
+    const { root } = mockRoot();
+    const a = new WorkspaceService(new FileSystemAccessStorage(root), new OpfsMetadata('ws-trash-race', Promise.resolve(root)));
+    const b = new WorkspaceService(new FileSystemAccessStorage(root), new OpfsMetadata('ws-trash-race', Promise.resolve(root)));
+    await a.init();
+    await b.init();
+    await a.createDocument('a.md', 'A 的正文');
+    await a.createDocument('b.md', 'B 的正文');
+    await Promise.all([a.deleteToTrash('a.md'), b.deleteToTrash('b.md')]);
+    const trash = await a.listTrash();
+    expect(trash.map((entry) => entry.path).sort()).toEqual(['a.md', 'b.md']);
+    expect(trash.map((entry) => new TextDecoder().decode(entry.bytes)).sort()).toEqual(['A 的正文', 'B 的正文']);
+  });
+
+  it('两个实例同时写入不同键也必须保留全部数据', async () => {
+    const { root } = mockRoot();
+    const a = new OpfsMetadata('ws-parallel', Promise.resolve(root));
+    const b = new OpfsMetadata('ws-parallel', Promise.resolve(root));
+    await Promise.all([a.get('trash'), b.get('trash')]);
+    await Promise.all([a.set('trash', ['重要稿']), b.set('recent', ['a.md'])]);
+    const fresh = new OpfsMetadata('ws-parallel', Promise.resolve(root));
+    expect(await fresh.get('trash')).toEqual(['重要稿']);
+    expect(await fresh.get('recent')).toEqual(['a.md']);
+  });
+
+  it('另一实例写入后读取同一个键应得到新值，避免基于旧缓存追加回收站', async () => {
+    const { root } = mockRoot();
+    const a = new OpfsMetadata('ws-fresh-read', Promise.resolve(root));
+    const b = new OpfsMetadata('ws-fresh-read', Promise.resolve(root));
+    await b.get('trash');
+    await a.set('trash', ['第一份']);
+    const entries = await b.get<string[]>('trash') ?? [];
+    await b.set('trash', [...entries, '第二份']);
+    expect(await new OpfsMetadata('ws-fresh-read', Promise.resolve(root)).get('trash'))
+      .toEqual(['第一份', '第二份']);
+  });
+
   it('set → get → delete → keys（跨实例恢复）', async () => {
     const { root } = mockRoot();
     const meta1 = new OpfsMetadata('ws-test', Promise.resolve(root));

@@ -9,6 +9,8 @@
 
 export type StorageKind = 'browser' | 'native' | 'memory';
 
+export { withStorageLock } from './locks.js';
+
 /** 文件/目录条目信息。path 一律为 POSIX 风格相对路径（工作区根为 ''）。 */
 export interface StatInfo {
   path: string;
@@ -90,6 +92,8 @@ export interface MetadataStore {
   set(key: string, value: unknown): Promise<void>;
   delete(key: string): Promise<void>;
   keys(prefix?: string): Promise<string[]>;
+  /** 在同一事务/跨实例锁内读改写；更新函数必须同步且不调用本存储。 */
+  update?<T>(key: string, mutate: (current: T | undefined) => T): Promise<void>;
 }
 
 /**

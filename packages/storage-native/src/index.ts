@@ -4,6 +4,7 @@ import * as fs from '@tauri-apps/plugin-fs';
 import {
   CredentialStore,
   ExternalChangeError,
+  withStorageLock,
   type MetadataStore,
   type StatInfo,
   type StorageEvent,
@@ -114,10 +115,8 @@ export class TauriStorage implements StorageProvider {
         return { bytes, mtimeMs: afterMs, size: bytes.byteLength };
       }
     }
-    // 外部持续写入：退回最后一次读取内容与当前 mtime（上层有外部修改检测兜底）
-    const bytes = await fs.readFile(target);
-    const stat = await fs.stat(target).catch(() => undefined);
-    return { bytes, mtimeMs: stat?.mtime?.getTime?.() ?? Date.now(), size: bytes.byteLength };
+    // 持续变化或无法取得版本时安全失败，不返回旧正文与新基线的组合。
+    throw new ExternalChangeError(path);
   }
 
   async write(
@@ -191,11 +190,6 @@ export class TauriStorage implements StorageProvider {
  * 旧版全局 workspace-meta.json 属未发布的骨架期产物，不做迁移。
  */
 export class TauriMetadata implements MetadataStore {
-  private cache = new Map<string, unknown>();
-  private loaded = false;
-  /** 本次会话改过/删除的键（CR02）：写回时只覆盖这些键，其余保留磁盘最新值 */
-  private dirty = new Map<string, unknown>();
-  private removed = new Set<string>();
   private file = '';
   private readonly root: string;
 
@@ -204,7 +198,7 @@ export class TauriMetadata implements MetadataStore {
   }
 
   private async ensure(): Promise<void> {
-    if (this.loaded) return;
+    if (this.file) return;
     const workspaceId = await this.ensureWorkspaceId();
     const base = await join(await appDataDir(), 'workspace-meta');
     try {
@@ -213,14 +207,6 @@ export class TauriMetadata implements MetadataStore {
       // 已存在
     }
     this.file = await join(base, `${workspaceId}.json`);
-    try {
-      const raw = await fs.readFile(this.file);
-      const parsed = JSON.parse(new TextDecoder().decode(raw)) as Record<string, unknown>;
-      for (const [k, v] of Object.entries(parsed)) this.cache.set(k, reviveMetaValue(v));
-    } catch {
-      // 首次运行没有元数据文件
-    }
-    this.loaded = true;
   }
 
   /** 读取（或首次创建）目录的工作区身份（与 storage-browser 的 ensureWorkspaceId 同约定）。 */
@@ -239,58 +225,57 @@ export class TauriMetadata implements MetadataStore {
     return id;
   }
 
-  /** CR02：写回前重读磁盘最新内容，只覆盖本实例改过的键（同 OpfsMetadata）。
-   *  同实例的并发 flush 经链式串行化，避免旧快照覆盖新写入。 */
-  private flushChain: Promise<void> = Promise.resolve();
-
-  private async flush(): Promise<void> {
+  private async readValues(): Promise<Record<string, unknown>> {
     await this.ensure();
-    const run = this.flushChain.catch(() => undefined).then(() => this.doFlush());
-    this.flushChain = run;
-    await run;
+    if (!(await fs.exists(this.file))) return {};
+    const raw = await fs.readFile(this.file);
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(raw));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('工作区元数据格式损坏');
+    }
+    return parsed as Record<string, unknown>;
   }
 
-  private async doFlush(): Promise<void> {
-    const merged: Record<string, unknown> = {};
+  private async writeValues(values: Record<string, unknown>): Promise<void> {
+    const temporary = `${this.file}.tmp-${crypto.randomUUID()}`;
     try {
-      const raw = await fs.readFile(this.file);
-      const parsed = JSON.parse(new TextDecoder().decode(raw)) as Record<string, unknown>;
-      Object.assign(merged, parsed);
-    } catch {
-      // 无文件或损坏：从空开始
+      await fs.writeFile(temporary, new TextEncoder().encode(JSON.stringify(values)));
+      await fs.rename(temporary, this.file);
+    } finally {
+      if (await fs.exists(temporary)) await fs.remove(temporary);
     }
-    for (const [k, v] of this.dirty) merged[k] = encodeMetaValue(v);
-    for (const k of this.removed) delete merged[k];
-    await fs.writeFile(this.file, new TextEncoder().encode(JSON.stringify(merged)));
-    this.dirty.clear();
-    this.removed.clear();
   }
 
   async get<T = unknown>(key: string): Promise<T | undefined> {
-    await this.ensure();
-    return this.cache.get(key) as T | undefined;
+    return withStorageLock(`native-meta:${this.root}`, async () =>
+      reviveMetaValue((await this.readValues())[key]) as T | undefined);
   }
 
   async set(key: string, value: unknown): Promise<void> {
-    await this.ensure();
-    this.cache.set(key, value);
-    this.dirty.set(key, value);
-    this.removed.delete(key);
-    await this.flush();
+    await this.update(key, () => value);
+  }
+
+  async update<T>(key: string, mutate: (current: T | undefined) => T): Promise<void> {
+    await withStorageLock(`native-meta:${this.root}`, async () => {
+      const values = await this.readValues();
+      const value = mutate(reviveMetaValue(values[key]) as T | undefined);
+      await this.writeValues({ ...values, [key]: encodeMetaValue(value) });
+    });
   }
 
   async delete(key: string): Promise<void> {
-    await this.ensure();
-    this.cache.delete(key);
-    this.dirty.delete(key);
-    this.removed.add(key);
-    await this.flush();
+    await withStorageLock(`native-meta:${this.root}`, async () => {
+      const values = await this.readValues();
+      delete values[key];
+      await this.writeValues(values);
+    });
   }
 
   async keys(prefix?: string): Promise<string[]> {
-    await this.ensure();
-    const all = [...this.cache.keys()];
-    return prefix ? all.filter((k) => k.startsWith(prefix)) : all;
+    return withStorageLock(`native-meta:${this.root}`, async () => {
+      const all = Object.keys(await this.readValues());
+      return prefix ? all.filter((k) => k.startsWith(prefix)) : all;
+    });
   }
 }
 

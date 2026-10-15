@@ -14,6 +14,7 @@ class MemoryStorage implements StorageProvider {
   readonly kind = 'memory' as const;
   readonly displayName = '内存（测试）';
   files = new Map<string, { bytes: Uint8Array; mtimeMs: number }>();
+  declare listAll?: () => Promise<StatInfo[]>;
 
   async init() {}
   async list(): Promise<StatInfo[]> {
@@ -74,6 +75,36 @@ async function makeWs() {
   await ws.init();
   return { ws, storage, metadata };
 }
+
+describe('持续外部写入保护', () => {
+  it('读取一直无法获得稳定版本时必须报冲突，不能拼接旧正文和新基线', async () => {
+    const { ws, storage } = await makeWs();
+    await ws.createDocument('a.md', '最初正文');
+    storage.read = async (path: string) => {
+      const file = storage.files.get(path)!;
+      const old = file.bytes;
+      storage.files.set(path, { bytes: new TextEncoder().encode('外部新版本'), mtimeMs: file.mtimeMs + 1 });
+      return old;
+    };
+    await expect(ws.readDocument('a.md')).rejects.toBeInstanceOf(ExternalChangeError);
+  });
+});
+
+describe('大工作区操作不得依赖截断的界面列表', () => {
+  it('已存在文件不能因列表截断被新建覆盖，备份和目录移动包含全部文件', async () => {
+    const { ws, storage } = await makeWs();
+    await ws.createDocument('notes/first.md', '第一篇');
+    await ws.createDocument('notes/hidden-by-cap.md', '重要稿件');
+    const complete = storage.list.bind(storage);
+    storage.listAll = complete;
+    storage.list = async () => (await complete()).filter((entry) => entry.path === 'notes/first.md');
+    await expect(ws.createDocument('notes/hidden-by-cap.md', '覆盖')).rejects.toThrow('已存在');
+    expect(new TextDecoder().decode((await ws.readAllFiles()).get('notes/hidden-by-cap.md'))).toBe('重要稿件');
+    await ws.renamePath('notes', 'moved');
+    expect(new TextDecoder().decode(await storage.read('moved/hidden-by-cap.md'))).toBe('重要稿件');
+    expect(storage.files.has('notes/hidden-by-cap.md')).toBe(false);
+  });
+});
 
 describe('WorkspaceService 文档操作', () => {
   it('创建 → 读取 → 写入保留编码元信息', async () => {

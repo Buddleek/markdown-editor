@@ -1,6 +1,7 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import {
   ExternalChangeError,
+  withStorageLock,
   type MetadataStore,
   type StatInfo,
   type StorageProvider,
@@ -188,12 +189,6 @@ export class FileSystemAccessStorage implements StorageProvider {
  *  R08：二进制值（回收站 bytes）以 base64 可逆编码存储，旧格式（JSON 化的
  *  数字键对象）在读取时尽力还原，避免升级后无法恢复。 */
 export class OpfsMetadata implements MetadataStore {
-  private cache = new Map<string, unknown>();
-  private loaded = false;
-  /** 本次会话改过的键（CR02）：写回时只覆盖这些键，其余保留磁盘最新值 */
-  private dirty = new Map<string, unknown>();
-  /** 本次会话删除过的键 */
-  private removed = new Set<string>();
   private readonly opfsRoot: Promise<FileSystemDirectoryHandle> | null;
   private readonly workspaceId: string;
 
@@ -212,81 +207,55 @@ export class OpfsMetadata implements MetadataStore {
     return (await this.dirHandle()).getFileHandle('meta.json', { create: true });
   }
 
-  private async ensure(): Promise<void> {
-    if (this.loaded) return;
-    try {
-      const file = await (await this.fileHandle()).getFile();
-      const parsed = JSON.parse(await file.text()) as unknown;
-      if (parsed && typeof parsed === 'object') {
-        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-          this.cache.set(k, reviveMetaValue(v));
-        }
-      }
-    } catch {
-      // 首次运行没有元数据文件
+  /** 必须在工作区锁内读取最新值；不把损坏或读取失败当作空元数据覆盖。 */
+  private async readValues(): Promise<Record<string, unknown>> {
+    const file = await (await this.fileHandle()).getFile();
+    const text = await file.text();
+    if (!text) return {}; // 首次创建的空文件
+    const parsed: unknown = JSON.parse(text);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('工作区元数据格式损坏');
     }
-    this.loaded = true;
+    return parsed as Record<string, unknown>;
   }
 
-  /**
-   * CR02：写回前重读磁盘最新内容，只覆盖本实例改过的键。
-   * 同一工作区的另一个实例（另一标签页/进程）在本次会话期间的写入
-   * 不会被本实例的旧缓存整体抹掉。残余的并发窗口由键级 LWW 承担。
-   * 同实例的并发 flush（上层多处 fire-and-forget 调用 set）经链式串行化，
-   * 否则后完成者会用旧快照覆盖先完成者刚写入的键。
-   */
-  private flushChain: Promise<void> = Promise.resolve();
-
-  private async flush(): Promise<void> {
-    await this.ensure();
-    const run = this.flushChain.catch(() => undefined).then(() => this.doFlush());
-    this.flushChain = run;
-    await run;
-  }
-
-  private async doFlush(): Promise<void> {
-    const merged: Record<string, unknown> = {};
-    try {
-      const file = await (await this.fileHandle()).getFile();
-      const parsed = JSON.parse(await file.text()) as unknown;
-      if (parsed && typeof parsed === 'object') Object.assign(merged, parsed as Record<string, unknown>);
-    } catch {
-      // 无文件或损坏：从空开始
-    }
-    for (const [k, v] of this.dirty) merged[k] = encodeMetaValue(v);
-    for (const k of this.removed) delete merged[k];
+  private async writeValues(values: Record<string, unknown>): Promise<void> {
     const writable = await (await this.fileHandle()).createWritable();
-    await writable.write(new TextEncoder().encode(JSON.stringify(merged)) as BufferSource);
+    await writable.write(new TextEncoder().encode(JSON.stringify(values)) as BufferSource);
     await writable.close();
-    this.dirty.clear();
-    this.removed.clear();
   }
 
   async get<T = unknown>(key: string): Promise<T | undefined> {
-    await this.ensure();
-    return this.cache.get(key) as T | undefined;
+    return withStorageLock(`opfs-meta:${this.workspaceId}`, async () =>
+      reviveMetaValue((await this.readValues())[key]) as T | undefined);
   }
 
   async set(key: string, value: unknown): Promise<void> {
-    await this.ensure();
-    this.cache.set(key, value);
-    this.dirty.set(key, value);
-    this.removed.delete(key);
-    await this.flush();
+    await this.update(key, () => value);
+  }
+
+  async update<T>(key: string, mutate: (current: T | undefined) => T): Promise<void> {
+    // 连同业务层的列表追加一起互斥，避免同一键的 get+set 再次丢更新。
+    await withStorageLock(`opfs-meta:${this.workspaceId}`, async () => {
+      const values = await this.readValues();
+      const value = mutate(reviveMetaValue(values[key]) as T | undefined);
+      await this.writeValues({ ...values, [key]: encodeMetaValue(value) });
+    });
   }
 
   async delete(key: string): Promise<void> {
-    await this.ensure();
-    this.cache.delete(key);
-    this.dirty.delete(key);
-    this.removed.add(key);
-    await this.flush();
+    await withStorageLock(`opfs-meta:${this.workspaceId}`, async () => {
+      const values = await this.readValues();
+      delete values[key];
+      await this.writeValues(values);
+    });
   }
 
   async keys(prefix?: string): Promise<string[]> {
-    await this.ensure();
-    const all = [...this.cache.keys()];
-    return prefix ? all.filter((k) => k.startsWith(prefix)) : all;
+    return withStorageLock(`opfs-meta:${this.workspaceId}`, async () => {
+      const all = Object.keys(await this.readValues());
+      return prefix ? all.filter((k) => k.startsWith(prefix)) : all;
+    });
   }
 }
 
