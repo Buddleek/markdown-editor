@@ -5,6 +5,7 @@
 ## 当前状态（main @ 175b767 之后的提交序列）
 
 - **质量**：四轮评审缺陷全部闭环——R01–R12（前两轮）、CR01–CR12（第三轮）、第四轮 13 项，以及会话内新发现的多项（fetch 绑定、CORS 缺失、同步截断守卫时序等），全部带回归测试。
+- **范围变更（2026-10-15，产品决策）**：移除编辑/实时/双栏/预览多模式，**实时渲染（Typora 风格）成为唯一编辑视图**——Mermaid 图表（含主题联动重渲染）与已渲染链接的点击导航内嵌进装饰层，预览面板删除；E2E 内容断言从预览面板迁移到编辑器视口 + IndexedDB。过程中修复两个由此暴露的隐性缺陷：① @lezer/markdown 的 URL 子节点名为 `URL`（原代码取 `LinkURL` 恒为空 → 实时层图片恒显示附件缺失、链接导航失效）；② 块替换装饰覆盖文档末尾换行符导致光标弹回（CM6 约束）。验证基线不变（145 单测 / 10 E2E / typecheck / build 全绿）。
 - **功能**：Web MVP 完整；同步闭环 = 文本 + 二进制附件（SYNC-04）+ 自动后台同步 + 冲突差异视图（LCS diff、逐项取舍）+ 同步后会话协调 + 凭据存储抽象（浏览器 localStorage / Tauri appData 文件，接口在 storage-contracts）。
 - **验证基线（全绿）**：`pnpm test` 145 个单测；`pnpm e2e` 10 个端到端（含多设备同步全链路：推送→拉取→冲突→差异视图采用云端→收敛）；`pnpm typecheck`；`pnpm build`。
 - **桌面**：`apps/native` release 编译通过（Rust 1.99 MSVC），NSIS 安装包已产出（`src-tauri/target/release/bundle/nsis/*-setup.exe`，8.7 MiB），exe 启动冒烟通过。MSI 打包需 .NET Framework 3.5（WiX light.exe 依赖），未装时用 `pnpm tauri build --bundles nsis`。
