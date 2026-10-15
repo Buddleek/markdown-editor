@@ -1,5 +1,5 @@
 import { mkdir } from 'node:fs/promises';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { join } from 'node:path';
 import Fastify, { type FastifyInstance } from 'fastify';
 import cors from '@fastify/cors';
@@ -10,10 +10,23 @@ export interface BuildServerOptions {
   /** 数据目录（状态 JSON + 附件文件）；默认 ./data 或 SYNC_DATA_DIR */
   dataDir?: string;
   logger?: boolean;
+  /** 管理令牌（Bearer）：未设置时 /v1/admin/* 全部禁用。默认 SYNC_ADMIN_TOKEN */
+  adminToken?: string;
+  /** 注册邀请码：设置后注册必须携带匹配的 inviteCode。默认 SYNC_INVITE_CODE */
+  inviteCode?: string;
 }
 
 /** 免鉴权路由前缀 */
 const PUBLIC_ROUTES = ['/v1/health', '/v1/devices/register'];
+/** 管理路由前缀：用管理令牌鉴权（与设备令牌互不通用） */
+const ADMIN_PREFIX = '/v1/admin/';
+
+/** 常数时间字符串比较（哈希后比较，规避长度泄露）。 */
+function tokensEqual(a: string, b: string): boolean {
+  const da = createHash('sha256').update(a).digest();
+  const db = createHash('sha256').update(b).digest();
+  return timingSafeEqual(da, db);
+}
 
 /**
  * 同步服务应用工厂（计划书 6.2 接口草案的实现）。
@@ -24,11 +37,15 @@ const PUBLIC_ROUTES = ['/v1/health', '/v1/devices/register'];
  */
 export async function buildServer(options: BuildServerOptions = {}): Promise<FastifyInstance> {
   const dataDir = options.dataDir ?? process.env.SYNC_DATA_DIR ?? join(process.cwd(), 'data');
+  const adminToken = options.adminToken ?? process.env.SYNC_ADMIN_TOKEN ?? '';
+  const inviteCode = options.inviteCode ?? process.env.SYNC_INVITE_CODE ?? '';
   await mkdir(dataDir, { recursive: true });
   const store = new SyncStore(dataDir);
   await store.load();
 
   const app = Fastify({ logger: options.logger ?? false });
+  // 供测试与运维内省触达存储层（GC 宽限期调整、状态检查）
+  app.decorate('store', store);
 
   // CORS：Web 应用与同步服务器是不同源部署（用户自建服务器，地址任意），
   // 浏览器 fetch 缺少 CORS 头会直接失败。origin 反射请求源；带 Authorization
@@ -40,10 +57,25 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
     done(null, body);
   });
 
-  // 统一鉴权（公共路由除外）；设备归因写入请求上下文
+  // 统一鉴权（公共路由除外）；管理路由用管理令牌，其余用设备令牌。
+  // 设备归因写入请求上下文。
   app.addHook('onRequest', async (request, reply) => {
     const url = request.routeOptions?.url ?? request.url.split('?')[0] ?? '';
     if (PUBLIC_ROUTES.some((p) => url === p)) return;
+    if (url.startsWith(ADMIN_PREFIX)) {
+      if (!adminToken) {
+        await reply.code(503).send({ code: 'ADMIN_DISABLED', message: '服务器未配置管理令牌（SYNC_ADMIN_TOKEN）' });
+        return;
+      }
+      const provided = request.headers.authorization?.startsWith('Bearer ')
+        ? request.headers.authorization.slice(7)
+        : '';
+      if (!provided || !tokensEqual(provided, adminToken)) {
+        await reply.code(403).send({ code: 'ADMIN_REQUIRED', message: '需要有效的管理令牌' });
+        return;
+      }
+      return;
+    }
     const device = store.authenticate(request.headers.authorization);
     if (!device) {
       await reply.code(401).send({ code: 'AUTH_REQUIRED', message: '缺少或无效的设备令牌' });
@@ -73,7 +105,16 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
         return;
       }
     }
-    const body = (request.body ?? {}) as { name?: string };
+    const body = (request.body ?? {}) as { name?: string; inviteCode?: string };
+    // 邀请码（P3）：服务器配置后注册必须携带匹配值，把「任意网页可调用的
+    // 免鉴权端点」收紧为「知道邀请码的人」。校验走常数时间比较。
+    if (inviteCode) {
+      const provided = typeof body.inviteCode === 'string' ? body.inviteCode : '';
+      if (!provided || !tokensEqual(provided, inviteCode)) {
+        await reply.code(403).send({ code: 'INVITE_REQUIRED', message: '需要有效的邀请码才能注册设备' });
+        return;
+      }
+    }
     const device = store.registerDevice(typeof body.name === 'string' ? body.name : '未命名设备');
     await store.save();
     return { deviceId: device.deviceId, token: device.token };
@@ -108,6 +149,15 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
     if (result.status === 'rejected') {
       await reply.code(422).send({ code: 'OP_REJECTED', ...result });
       return;
+    }
+    // 删除后顺手 GC（P3）：墓碑文档的附件引用随 contents 移除，宽限期外的
+    // 孤儿附件得以清理。GC 失败不阻塞操作本身。
+    if (body.type === 'delete' && result.status === 'applied') {
+      try {
+        await store.gcAttachments();
+      } catch (err) {
+        request.log.warn({ err }, '附件 GC 失败（不影响本次操作）');
+      }
     }
     await store.save();
     return result;
@@ -193,6 +243,26 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
     }
     const bytes = await store.readAttachment(hash);
     await reply.type('application/octet-stream').send(bytes);
+  });
+
+  // ---------- 管理端点（P3）：管理令牌鉴权，未配置 SYNC_ADMIN_TOKEN 时禁用 ----------
+
+  app.post('/v1/admin/attachments/gc', async () => {
+    const result = await store.gcAttachments();
+    if (result.deleted.length > 0) await store.save();
+    return result;
+  });
+
+  app.get('/v1/admin/stats', async () => {
+    const snapshot = store.server.serialize();
+    const activeDevices = store.devices.filter((d) => d.revokedAt === null).length;
+    const attachmentBytes = [...store.attachments.values()].reduce((sum, a) => sum + a.size, 0);
+    return {
+      devices: { total: store.devices.length, active: activeDevices },
+      documents: { live: snapshot.contents.length, tombstones: snapshot.tombstones.length },
+      changeLog: { entries: snapshot.log.length },
+      attachments: { count: store.attachments.size, bytes: attachmentBytes },
+    };
   });
 
   return app;

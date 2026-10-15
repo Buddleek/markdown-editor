@@ -1,7 +1,7 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
-import { InMemorySyncServer } from '@md/sync-core';
+import { ATTACHMENT_REF_PREFIX, InMemorySyncServer } from '@md/sync-core';
 
 /**
  * 同步存储（v0）：文档语义全部委托 @md/sync-core 的 InMemorySyncServer
@@ -59,6 +59,9 @@ export class SyncStore {
   readonly server = new InMemorySyncServer();
   devices: DeviceRecord[] = [];
   attachments = new Map<string, AttachmentRecord>();
+  /** 附件 GC 宽限期：提交后未立即被文档引用（上传→推送之间有窗口），
+   *  宽限期内的孤儿不清理。默认 24 小时；测试可注入更小值。 */
+  gcGraceMs = 24 * 60 * 60 * 1000;
   private staged = new Map<string, { declaredHash: string; declaredSize: number; buf: Buffer }>();
 
   constructor(private readonly dataDir: string) {}
@@ -185,5 +188,48 @@ export class SyncStore {
   /** 读取已提交的附件字节（下载路由用；hash 须先经 64 位十六进制校验）。 */
   async readAttachment(hash: string): Promise<Buffer> {
     return readFile(join(this.attachmentsDir, hash));
+  }
+
+  // ---------- 附件 GC（P3）：清理不再被任何存活文档引用的附件 ----------
+
+  /**
+   * 引用集 = 存活文档 contents 中出现的 `__attachment__:<hash>`。contents 只含
+   * 未墓碑文档（delete 即移除条目），因此无需再查墓碑表。正文里恰好出现该
+   * 前缀的概率极低，且只会导致「多保留」而非误删——GC 的失败方向必须安全。
+   */
+  private referencedAttachmentHashes(): Set<string> {
+    const referenced = new Set<string>();
+    const pattern = new RegExp(`${ATTACHMENT_REF_PREFIX}([0-9a-f]{64})`, 'g');
+    for (const [, content] of this.server.serialize().contents) {
+      for (const match of content.matchAll(pattern)) {
+        referenced.add(match[1]!);
+      }
+    }
+    return referenced;
+  }
+
+  /**
+   * 清理孤儿附件（记录 + 磁盘文件）。孤儿 = 不在引用集且提交时间早于宽限期
+   * （宽限期覆盖「上传完成 → 引用操作推送」之间的窗口）。文件缺失按已删除
+   * 处理（记录仍清除）；调用方负责在删除非空时 save()。
+   */
+  async gcAttachments(options: { graceMs?: number } = {}): Promise<{
+    scanned: number;
+    deleted: string[];
+    kept: number;
+  }> {
+    const graceMs = options.graceMs ?? this.gcGraceMs;
+    const cutoff = Date.now() - graceMs;
+    const referenced = this.referencedAttachmentHashes();
+    const scanned = this.attachments.size;
+    const deleted: string[] = [];
+    for (const [hash, record] of this.attachments) {
+      if (referenced.has(hash)) continue;
+      if (record.committedAt > cutoff) continue;
+      this.attachments.delete(hash);
+      deleted.push(hash);
+      await unlink(join(this.attachmentsDir, hash)).catch(() => undefined);
+    }
+    return { scanned, deleted, kept: scanned - deleted.length };
   }
 }

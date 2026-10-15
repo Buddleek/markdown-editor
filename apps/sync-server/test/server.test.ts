@@ -253,6 +253,134 @@ describe('CR07 状态持久化的故障恢复', () => {
   });
 });
 
+describe('P3 附件 GC 与管理端点', () => {
+  /** 注册设备并上传一个附件，返回 auth 头与哈希。 */
+  async function uploadAttachment(app: Awaited<ReturnType<typeof buildServer>>, bytes: Buffer): Promise<{ auth: Record<string, string>; hash: string }> {
+    const reg = await app.inject({ method: 'POST', url: '/v1/devices/register', payload: { name: 'gc-dev' } });
+    const { token } = reg.json() as { token: string };
+    const auth = { authorization: `Bearer ${token}` };
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const init = await app.inject({ method: 'POST', url: '/v1/attachments/init', headers: auth, payload: { hash, size: bytes.length } });
+    const { uploadToken } = init.json() as { uploadToken: string };
+    await app.inject({ method: 'PUT', url: `/v1/attachments/${uploadToken}`, headers: { ...auth, 'content-type': 'application/octet-stream' }, payload: bytes });
+    const done = await app.inject({ method: 'POST', url: '/v1/attachments/complete', headers: auth, payload: { uploadToken } });
+    expect(done.json()).toMatchObject({ attachmentId: hash });
+    return { auth, hash };
+  }
+
+  it('删除文档后自动 GC：宽限期外的孤儿附件（记录+文件）被清理', async () => {
+    const dataDir = await makeDataDir();
+    const app = await buildServer({ dataDir });
+    const store = (app as unknown as { store: SyncStore }).store;
+    store.gcGraceMs = 0; // 测试：宽限期归零
+    const { auth, hash } = await uploadAttachment(app, Buffer.from('将成孤儿的附件'));
+
+    // 引用 → 下载可用
+    await app.inject({
+      method: 'POST', url: '/v1/sync/operations', headers: auth,
+      payload: op({ documentId: 'img.png', payload: { attachmentHash: hash } }),
+    });
+    expect(store.hasAttachment(hash)).toBe(true);
+
+    // 删除文档 → 自动 GC → 附件记录与磁盘文件都被清理
+    await app.inject({
+      method: 'POST', url: '/v1/sync/operations', headers: auth,
+      payload: op({ documentId: 'img.png', baseRevision: 1, type: 'delete', payload: {} }),
+    });
+    expect(store.hasAttachment(hash)).toBe(false);
+    await expect(readFile(join(dataDir, 'attachments', hash))).rejects.toThrow();
+    const raw = JSON.parse(await readFile(join(dataDir, 'sync-state.json'), 'utf8'));
+    expect(Object.keys(raw.attachments)).not.toContain(hash);
+    await app.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  it('GC 保留存活文档引用的附件；宽限期内的孤儿不清理', async () => {
+    const adminToken = 'admin-secret-token';
+    const app = await buildServer({ dataDir: await makeDataDir(), adminToken });
+    const adminAuth = { authorization: `Bearer ${adminToken}` };
+    const store = (app as unknown as { store: SyncStore }).store;
+    store.gcGraceMs = 0;
+    const live = await uploadAttachment(app, Buffer.from('存活附件'));
+    const orphan = await uploadAttachment(app, Buffer.from('宽限期内的孤儿'));
+
+    // live 被文档引用；orphan 上传后未引用（处于宽限窗口）
+    await app.inject({
+      method: 'POST', url: '/v1/sync/operations', headers: live.auth,
+      payload: op({ documentId: 'keep.png', payload: { attachmentHash: live.hash } }),
+    });
+
+    // 恢复默认宽限期 → orphan（committedAt=现在）不清理，live 因被引用也保留
+    store.gcGraceMs = 24 * 60 * 60 * 1000;
+    const gc = await app.inject({ method: 'POST', url: '/v1/admin/attachments/gc', headers: adminAuth });
+    expect(gc.statusCode).toBe(200);
+    expect(gc.json()).toMatchObject({ scanned: 2, deleted: [], kept: 2 });
+    expect(store.hasAttachment(live.hash)).toBe(true);
+    expect(store.hasAttachment(orphan.hash)).toBe(true);
+
+    // 宽限期归零再 GC：orphan 清理，live 因存活引用保留
+    store.gcGraceMs = 0;
+    const gc2 = await app.inject({ method: 'POST', url: '/v1/admin/attachments/gc', headers: adminAuth });
+    expect(gc2.json()).toMatchObject({ scanned: 2, deleted: [orphan.hash], kept: 1 });
+    expect(store.hasAttachment(live.hash)).toBe(true);
+    expect(store.hasAttachment(orphan.hash)).toBe(false);
+    await app.close();
+  });
+
+  it('注册邀请码：配置后缺失/错误 403，正确放行；未配置时无需邀请码', async () => {
+    const invite = 'invite-secret';
+    const app = await buildServer({ dataDir: await makeDataDir(), inviteCode: invite });
+
+    const missing = await app.inject({ method: 'POST', url: '/v1/devices/register', payload: { name: 'x' } });
+    expect(missing.statusCode).toBe(403);
+    expect(missing.json().code).toBe('INVITE_REQUIRED');
+
+    const wrong = await app.inject({ method: 'POST', url: '/v1/devices/register', payload: { name: 'x', inviteCode: '错误码' } });
+    expect(wrong.statusCode).toBe(403);
+
+    const ok = await app.inject({ method: 'POST', url: '/v1/devices/register', payload: { name: 'x', inviteCode: invite } });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toHaveProperty('token');
+    await app.close();
+
+    // 未配置邀请码：无需携带（既有开放注册行为不变）
+    const open = await buildServer({ dataDir: await makeDataDir() });
+    const free = await open.inject({ method: 'POST', url: '/v1/devices/register', payload: { name: 'y' } });
+    expect(free.statusCode).toBe(200);
+    await open.close();
+  });
+
+  it('管理端点：未配置管理令牌禁用；令牌不符 403；设备令牌不通用', async () => {
+    const noAdmin = await buildServer({ dataDir: await makeDataDir() });
+    const disabled = await noAdmin.inject({ method: 'GET', url: '/v1/admin/stats' });
+    expect(disabled.statusCode).toBe(503);
+    expect(disabled.json().code).toBe('ADMIN_DISABLED');
+    await noAdmin.close();
+
+    const adminToken = 'admin-secret-token';
+    const app = await buildServer({ dataDir: await makeDataDir(), adminToken });
+    const reg = await app.inject({ method: 'POST', url: '/v1/devices/register', payload: {} });
+    const deviceToken = (reg.json() as { token: string }).token;
+
+    const wrong = await app.inject({ method: 'GET', url: '/v1/admin/stats', headers: { authorization: 'Bearer wrong' } });
+    expect(wrong.statusCode).toBe(403);
+    expect(wrong.json().code).toBe('ADMIN_REQUIRED');
+
+    // 设备令牌不是管理令牌（互不通用）
+    const asDevice = await app.inject({ method: 'GET', url: '/v1/admin/stats', headers: { authorization: `Bearer ${deviceToken}` } });
+    expect(asDevice.statusCode).toBe(403);
+
+    // 管理令牌访问设备端点同样不通（仍需设备令牌）
+    const adminOnSync = await app.inject({ method: 'GET', url: '/v1/sync/changes', headers: { authorization: `Bearer ${adminToken}` } });
+    expect(adminOnSync.statusCode).toBe(401);
+
+    const ok = await app.inject({ method: 'GET', url: '/v1/admin/stats', headers: { authorization: `Bearer ${adminToken}` } });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toMatchObject({ devices: { total: 1, active: 1 }, documents: { live: 0, tombstones: 0 }, attachments: { count: 0 } });
+    await app.close();
+  });
+});
+
 describe('SYNC-04 附件通道（上传/去重/下载/协议引用）', () => {
   it('init → 上传 → complete → 引用 upsert → 下载 roundtrip', async () => {
     const app = await buildServer({ dataDir: await makeDataDir() });

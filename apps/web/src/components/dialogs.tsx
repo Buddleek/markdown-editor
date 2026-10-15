@@ -67,6 +67,7 @@ export function SettingsDialog(props: { onClose: () => void; onConflicts?: (conf
   const [sync, setSync] = useState<SyncSettings | null>(() => loadSyncSettings());
   const [serverUrl, setServerUrl] = useState(sync?.serverUrl ?? 'http://127.0.0.1:8787');
   const [deviceName, setDeviceName] = useState(sync?.deviceName ?? '这台设备');
+  const [inviteCode, setInviteCode] = useState('');
   const [syncBusy, setSyncBusy] = useState(false);
   /** 工作区里尚未处理的云端冲突副本（「xx (云端-N).md」），供差异视图重新打开 */
   const [cloudCopies, setCloudCopies] = useState<Array<{ path: string; conflictPath: string }>>([]);
@@ -248,6 +249,10 @@ export function SettingsDialog(props: { onClose: () => void; onConflicts?: (conf
             <label htmlFor="sync-device">设备名称</label>
             <input id="sync-device" type="text" value={deviceName} onChange={(e) => setDeviceName(e.target.value)} />
           </div>
+          <div className="form-row">
+            <label htmlFor="sync-invite">邀请码（可选，服务器开启邀请注册时必填）</label>
+            <input id="sync-invite" type="password" value={inviteCode} onChange={(e) => setInviteCode(e.target.value)} placeholder="服务器未开启邀请码时留空" />
+          </div>
           <div className="modal-actions" style={{ justifyContent: 'flex-start' }}>
             <Button
               variant="primary"
@@ -257,7 +262,8 @@ export function SettingsDialog(props: { onClose: () => void; onConflicts?: (conf
                 try {
                   const { SyncHttpClient } = await import('@md/sync-core');
                   const client = new SyncHttpClient(serverUrl.trim(), null);
-                  const registered = await client.registerDevice(deviceName.trim());
+                  const code = inviteCode.trim();
+                  const registered = await client.registerDevice(deviceName.trim(), code || undefined);
                   const next: SyncSettings = {
                     serverUrl: serverUrl.trim(),
                     deviceName: deviceName.trim(),

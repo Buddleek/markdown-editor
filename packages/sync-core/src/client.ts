@@ -69,9 +69,10 @@ export class SyncHttpClient {
     return (await res.json()) as T;
   }
 
-  /** 注册设备（免鉴权），返回后续请求使用的设备 ID 与令牌。 */
-  async registerDevice(name: string): Promise<RegisteredDevice> {
-    const result = await this.request<RegisteredDevice>('POST', '/v1/devices/register', { name }, { auth: false });
+  /** 注册设备（免鉴权；服务器开启邀请码时必须传入），返回设备 ID 与令牌。 */
+  async registerDevice(name: string, inviteCode?: string): Promise<RegisteredDevice> {
+    const body = inviteCode ? { name, inviteCode } : { name };
+    const result = await this.request<RegisteredDevice>('POST', '/v1/devices/register', body, { auth: false });
     this.token = result.token;
     return result;
   }
