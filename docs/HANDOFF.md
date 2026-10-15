@@ -1,63 +1,89 @@
-# 会话交接备忘（2026-10-15）
+# 会话交接备忘（2026-10-15，P2/P3 批次后更新）
 
 > 用途：跨会话接力。新会话从这里恢复全部上下文；完成一项就在本文档勾一项。
 
-## 当前状态（main @ 175b767 之后的提交序列）
+## 当前状态（main @ 8600bcf 之后的提交序列）
 
-- **质量**：四轮评审缺陷全部闭环——R01–R12（前两轮）、CR01–CR12（第三轮）、第四轮 13 项，以及会话内新发现的多项（fetch 绑定、CORS 缺失、同步截断守卫时序等），全部带回归测试。
-- **范围变更（2026-10-15，产品决策）**：移除编辑/实时/双栏/预览多模式，**实时渲染（Typora 风格）成为唯一编辑视图**——Mermaid 图表（含主题联动重渲染）与已渲染链接的点击导航内嵌进装饰层，预览面板删除；E2E 内容断言从预览面板迁移到编辑器视口 + IndexedDB。过程中修复两个由此暴露的隐性缺陷：① @lezer/markdown 的 URL 子节点名为 `URL`（原代码取 `LinkURL` 恒为空 → 实时层图片恒显示附件缺失、链接导航失效）；② 块替换装饰覆盖文档末尾换行符导致光标弹回（CM6 约束）。验证基线不变（145 单测 / 10 E2E / typecheck / build 全绿）。
-- **功能**：Web MVP 完整；同步闭环 = 文本 + 二进制附件（SYNC-04）+ 自动后台同步 + 冲突差异视图（LCS diff、逐项取舍）+ 同步后会话协调 + 凭据存储抽象（浏览器 localStorage / Tauri appData 文件，接口在 storage-contracts）。
-- **验证基线（全绿）**：`pnpm test` 145 个单测；`pnpm e2e` 10 个端到端（含多设备同步全链路：推送→拉取→冲突→差异视图采用云端→收敛）；`pnpm typecheck`；`pnpm build`。
-- **桌面**：`apps/native` release 编译通过（Rust 1.99 MSVC），NSIS 安装包已产出（`src-tauri/target/release/bundle/nsis/*-setup.exe`，8.7 MiB），exe 启动冒烟通过。MSI 打包需 .NET Framework 3.5（WiX light.exe 依赖），未装时用 `pnpm tauri build --bundles nsis`。
+- **质量**：四轮评审缺陷全部闭环；本批次又修复两个随测试暴露的隐性缺陷
+  （@lezer/markdown URL 节点名错误导致实时层图片恒「附件缺失」；块替换覆盖文末
+  换行符导致光标弹回）。
+- **功能**：Web MVP 完整；**编辑视图已收敛为单一实时渲染（Typora 风格，2026-10-15
+  范围变更）**，Mermaid 与链接点击导航内嵌装饰层，预览面板删除；同步闭环 = 文本 +
+  二进制附件 + 自动后台同步 + 冲突差异视图 + 同步后会话协调；**AI 改写端到端可用**
+  （默认关闭：设置配 OpenAI 兼容服务 → 选区 → 显式授权 → diff 接受，密钥走凭据存储）；
+  检索为**增量索引**（万篇规模，mtime/size 校验缓存 + 折叠全文门禁）。
+- **验证基线（全绿）**：`pnpm test` 181 个单测；`pnpm e2e` 11 个端到端（含多设备同步
+  全链路与 AI 改写链路）；`pnpm typecheck`；`pnpm build`（13 包）。
+- **P2/P3 完成情况（2026-10-15 批次）**：
+  - [x] 语法样本集 28 → **100**（`gen-syntax-fixtures.mjs` 生成 29–100 + 逐样本渲染断言
+    `markdown-renderer/test/fixtures.test.ts`；样本集实测修订文档两处：GFM 脚注已随
+    remark-gfm v4 启用（markdown-compatibility.md 已改）；仅定义无引用的脚注不进渲染输出）
+  - [x] 万篇检索索引（SEARCH-02）：`WorkspaceSearcher` 接口不变，新增增量 deps
+    （listEntries + readDocument），Sidebar 改稳定实例；万篇冷启动 <5s / 热查询 <1s
+  - [x] AI 实现：`ai-adapter` 契约落地（HttpAIProvider/DefaultFreshnessChecker/
+    hashSelection/StaticConsentGate）+ 应用侧 AiDialog；凭据存储键控化
+    （CredentialStore 带 key，桌面凭据文件 `{secrets:{...}}` 兼容旧 `{token}`）
+  - [x] 多标签页同步互斥：`runWithSyncMutex`（Web Locks 优先 + 进程内兜底）
+  - [x] 附件 GC：引用集推导（contents 的 `__attachment__:` 前缀）+ 宽限期（默认 24h）；
+    删除后自动 GC + 管理端点手动触发
+  - [x] 管理端点：`/v1/admin/attachments/gc`、`/v1/admin/log/compact`、`/v1/admin/stats`
+    （SYNC_ADMIN_TOKEN，常数时间比较，未配置即禁用）
+  - [x] 注册邀请码：SYNC_INVITE_CODE 配置后注册必须携带（403 INVITE_REQUIRED）；
+    客户端设置对话框加可选邀请码输入
+  - [x] >5000 条目工作区：`StorageProvider.listAll?` + `WorkspaceService.listAllFiles`，
+    同步改走完整列举（不再拒绝）；UI 树保留截断保护
+  - [x] 变更日志压缩：`compactLog` 合成全量快照（存活 upsert + 墓碑）+ 游标虚拟下标
+    夹取，慢客户端可完整重建（引擎重放幂等）；超 2 万条自动压缩 + 管理端点；
+    seen 记忆封顶 5 万
+  - [x] 存储抽象：`apps/sync-server/src/backends.ts`（SyncStateBackend +
+    AttachmentBlobStore 接口 + 本地文件默认实现）——PostgreSQL/对象存储按接口替换即可
+- [ ] 移动端容器决策：**调研完成**（`docs/mobile-container-research-2026-10-15.md`），
+  维持 Tauri 优先；剩余步骤需 Android SDK/NDK 安装 + 真机（见下）
 - git 工作区干净；**改动务必按主题拆 commit**（沿用现有风格：中文说明 + 关键文件列表）。
 
 ## 环境备忘（本机）
 
-- Node 24；pnpm 11.21（shim 已装入 `%APPDATA%\npm`，`pnpm` 可直接用；备选 `corepack pnpm`）。
+- Node 24（**自带真实 `navigator.locks`**——测试兜底路径需显式移除）；pnpm 11.21。
 - 端口约定：dev 5173、sync-server 默认 8787、E2E 专用 8791。
-- E2E 本地跑系统 Edge（channel msedge）。注意：本沙箱内 headless Edge 有偶发 renderer 异常与性能时钟怪象——遇到诡异挂起先怀疑环境，可用 `npx playwright test --headed` 或换 chromium 验证。
-- Playwright 交互陷阱（sync.spec.ts 里已有解法）：按钮点击后文案会变的（立即同步→同步中…）要用双文案定位器；toast 存活 12s，断言前先等 `.toast` 清零；设置对话框被 modal-mask 挡住时不要再点 mask 下的按钮。
-- Rust/桌面：`cargo check`、`tauri build --bundles nsis` 均已验证；GNU 工具链不可用（见 apps/native/README.md 的工具链记录）。
+- E2E 本地跑系统 Edge（channel msedge）。headless Edge 偶发 renderer 异常——诡异挂起
+  先怀疑环境。Playwright 陷阱（sync.spec.ts 有解法）：双文案定位器；等 `.toast` 清零；
+  modal-mask 挡住的按钮不要点。
+- Rust/桌面：MSVC 工具链已验证；GNU 不可用。**注意：改完代码后 E2E 前必须
+  `pnpm build`**——production.spec 跑的是 `vite preview` 服务的 dist 旧产物。
 
 ## 已知未验证边界（如实声明）
 
-- [ ] CR02 原生元数据的**桌面交互级**验证（多实例交替写入需在真实桌面窗口操作；逻辑与已测的 OpfsMetadata 同构）。
-- [ ] CR06 表格路径的抓包级验证（逻辑与预览面板共用同一中和管线，代码路径已统一）。
+- [ ] 移动端真机 8 项清单（阻塞：Android SDK/NDK 安装 + 真机；iOS 需 Mac）。
+- [ ] 日志压缩的**长周期**行为：合成快照在「多设备长期离线 > 压缩窗口」场景依赖
+  引擎重放幂等（已测单轮夹取重建），多轮压缩 × 多设备组合建议实测一轮。
+- [ ] AI 真实服务联调（E2E 为路由拦截 mock；真实 OpenAI 兼容服务的兼容性未实测）。
+- [ ] CR02 原生元数据桌面交互级验证；CR06 表格路径抓包级验证。
 - [ ] MSI 打包（装 .NET 3.5 后 `pnpm tauri build` 全量重跑）。
 
 ## 后续任务
 
-### P2（计划书内里程碑）
-- [ ] 移动端容器决策（ADR-0002 停止/切换条件；`lib.rs` 已按 mobile 入口模式编写）
-  - [x] **调研完成**（2026-10-15，`docs/mobile-container-research-2026-10-15.md`）：维持 Tauri 优先；
-    键盘 insets 是唯一容器级缺口（tauri#10631 open，有成型 workaround）；iOS 构建必须 Mac
-    （Android 在本机先行）；停止/切换条件已具体化为 4 条可判定条款（调研文档 §5）。
-    剩余：Android SDK/NDK 安装 → `tauri android init` → bootstrap.ts 移动应用工作区分支 →
-    真机 8 项清单（先测软键盘遮挡）；iOS 等 Mac。
-- [ ] AI 实现（`ai-adapter` 契约就绪：最小上下文、显式授权、freshness、diff 接受）
-- [ ] 语法样本集 28 → ≥100（`pnpm gen:fixtures`，新增需同步补渲染断言）
-- [ ] 万篇检索索引（SEARCH-02，`WorkspaceSearcher` 接口不变）
+### P2（剩余）
+- [ ] 移动端容器：Android SDK/NDK 安装 → `tauri android init` → bootstrap.ts 移动
+  应用工作区分支（dialog 插件移动端不支持文件夹选择）→ 真机 8 项清单；iOS 等 Mac。
+  调研结论与可判定停止/切换条款见 `docs/mobile-container-research-2026-10-15.md` §5。
 
-### P3（同步/服务器加固）
-- [ ] 服务器 PostgreSQL + 对象存储；变更日志压缩（当前无限追加）
-- [ ] 附件 GC（文档删除后服务器附件文件仍留存）
-- [ ] 多标签页同步互斥（`syncInFlight` 是每标签页独立的；用 Web Locks API）
-- [ ] >5000 条目工作区的分页列举/增量索引（当前同步直接拒绝以防误删）
-- [ ] 注册端点邀请码/管理端点（已有按 IP 限流 10 次/5 分钟）
+### P3（剩余）
+- [ ] PostgreSQL + 对象存储的**真实实现**（接口已就位：`backends.ts`，本批交付接缝）
 
 ### P4（工程与文档）
-- [ ] 第四轮评审（13 项，2026-10-15 会话内完成）落档为 docs/ 正式评审文档
+- [ ] 第四轮评审落档 docs/ 正式评审文档
 - [ ] CI 覆盖确认（test + typecheck + build + e2e 全门槛）
 - [ ] `docs/release-checklist.md` 逐项过一遍
 
 ## 常用命令
 
 ```bash
-pnpm test          # Vitest 全量（145）
+pnpm test          # Vitest 全量（181）
 pnpm typecheck     # tsc --noEmit
-pnpm build         # 全包构建（含 web/dist）
-pnpm e2e           # Playwright 全量（10，本地 Edge）
+pnpm build         # 全包构建（含 web/dist；E2E 前必跑）
+pnpm e2e           # Playwright 全量（11，本地 Edge）
 pnpm e2e -- tests/e2e/sync.spec.ts   # 只跑同步 E2E
 cd apps/native && pnpm tauri build --bundles nsis   # 桌面安装包
 cd apps/sync-server && node dist/index.js            # 本地同步服务器（8787）
+# 服务器可选环境变量：SYNC_ADMIN_TOKEN（启用管理端点）、SYNC_INVITE_CODE（邀请注册）
 ```
