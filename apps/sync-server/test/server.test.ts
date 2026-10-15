@@ -381,6 +381,65 @@ describe('P3 附件 GC 与管理端点', () => {
   });
 });
 
+describe('P3：日志压缩与存储抽象', () => {
+  it('管理端点手动压缩：落后游标拿到合成快照并重建全部内容', async () => {
+    const adminToken = 'admin-secret-token';
+    const app = await buildServer({ dataDir: await makeDataDir(), adminToken });
+    const adminAuth = { authorization: `Bearer ${adminToken}` };
+    const reg = await app.inject({ method: 'POST', url: '/v1/devices/register', payload: {} });
+    const auth = { authorization: `Bearer ${(reg.json() as { token: string }).token}` };
+    for (let i = 0; i < 5; i++) {
+      await app.inject({ method: 'POST', url: '/v1/sync/operations', headers: auth,
+        payload: op({ documentId: 'd' + i, payload: { content: '内容' + i } }) });
+    }
+    const compact = await app.inject({ method: 'POST', url: '/v1/admin/log/compact', headers: adminAuth, payload: { keepEntries: 1 } });
+    expect(compact.json()).toMatchObject({ trimmed: 4 });
+    const logLength = (compact.json() as { logLength: number }).logLength;
+    expect(logLength).toBeGreaterThan(1); // 快照 + 保留窗口
+    // 落后游标（0）夹取到窗口起点：分页拉完可重建全部存活文档
+    const collected: Array<{ documentId: string; content?: string }> = [];
+    let cursor = '0';
+    for (;;) {
+      const page = await app.inject({ method: 'GET', url: `/v1/sync/changes?cursor=${encodeURIComponent(cursor)}&limit=3`, headers: auth });
+      const data = page.json() as { cursor: string; changes: Array<{ documentId: string; content?: string }>; hasMore: boolean };
+      collected.push(...data.changes);
+      cursor = data.cursor;
+      if (!data.hasMore) break;
+    }
+    for (let i = 0; i < 5; i++) {
+      expect(collected.some((c) => c.documentId === 'd' + i && c.content === '内容' + i)).toBe(true);
+    }
+    await app.close();
+  });
+
+  it('存储抽象：注入内存 backend 后行为等价（重启恢复语义由 backend 承担）', async () => {
+    const { SyncStore } = await import('../src/store.js');
+    const dataDir = await makeDataDir();
+    let saved = 0;
+    const memState = {
+      data: null as null | { version: 1; devices: unknown[]; server: unknown; attachments: Record<string, unknown> },
+      async load() { return this.data; },
+      async save(state: NonNullable<typeof this.data>) { saved += 1; this.data = JSON.parse(JSON.stringify(state)); },
+    };
+    const blobs = new Map<string, Uint8Array>();
+    const memBlobs = {
+      async put(hash: string, bytes: Uint8Array) { blobs.set(hash, bytes); },
+      async get(hash: string) { const b = blobs.get(hash); if (!b) throw new Error('missing'); return b; },
+      async delete(hash: string) { blobs.delete(hash); },
+    };
+    const store = new SyncStore(dataDir, { state: memState, blobs: memBlobs });
+    await store.load();
+    const { deviceId, token } = store.registerDevice('mem-dev');
+    await store.save();
+    expect(saved).toBe(1);
+    expect(store.authenticate(`Bearer ${token}`)?.deviceId).toBe(deviceId);
+    // 重启（新实例同 backend）恢复设备与幂等记忆
+    const store2 = new SyncStore(dataDir, { state: memState, blobs: memBlobs });
+    await store2.load();
+    expect(store2.authenticate(`Bearer ${token}`)?.deviceId).toBe(deviceId);
+    await rm(dataDir, { recursive: true, force: true }).catch(() => undefined);
+  });
+});
 describe('SYNC-04 附件通道（上传/去重/下载/协议引用）', () => {
   it('init → 上传 → complete → 引用 upsert → 下载 roundtrip', async () => {
     const app = await buildServer({ dataDir: await makeDataDir() });

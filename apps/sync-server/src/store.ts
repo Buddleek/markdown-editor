@@ -1,13 +1,13 @@
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { ATTACHMENT_REF_PREFIX, InMemorySyncServer } from '@md/sync-core';
+import { FileAttachmentStore, FileStateBackend, type AttachmentBlobStore, type SyncStateBackend } from './backends.js';
 
 /**
- * 同步存储（v0）：文档语义全部委托 @md/sync-core 的 InMemorySyncServer
+ * 同步存储：文档语义全部委托 @md/sync-core 的 InMemorySyncServer
  * （与 tests/sync-scenarios 验证过的参考实现同源），本层只负责：
- * 设备与令牌（SYNC-01）、附件暂存与提交（SYNC-04）、JSON 文件持久化。
- * PostgreSQL + 对象存储属 M4 后续加固（计划书 6.1）。
+ * 设备与令牌（SYNC-01）、附件暂存与提交（SYNC-04）、状态持久化与附件字节
+ * 的落点（默认本地文件；PostgreSQL/对象存储经 backends 接口替换，计划书 6.1）。
  */
 
 export interface DeviceRecord {
@@ -63,8 +63,16 @@ export class SyncStore {
    *  宽限期内的孤儿不清理。默认 24 小时；测试可注入更小值。 */
   gcGraceMs = 24 * 60 * 60 * 1000;
   private staged = new Map<string, { declaredHash: string; declaredSize: number; buf: Buffer }>();
+  private readonly stateBackend: SyncStateBackend;
+  readonly blobs: AttachmentBlobStore;
 
-  constructor(private readonly dataDir: string) {}
+  constructor(
+    private readonly dataDir: string,
+    backends: { state?: SyncStateBackend; blobs?: AttachmentBlobStore } = {},
+  ) {
+    this.stateBackend = backends.state ?? new FileStateBackend(dataDir);
+    this.blobs = backends.blobs ?? new FileAttachmentStore(dataDir);
+  }
 
   get stateFile(): string {
     return join(this.dataDir, 'sync-state.json');
@@ -75,34 +83,17 @@ export class SyncStore {
   }
 
   async load(): Promise<void> {
-    await mkdir(this.dataDir, { recursive: true });
-    await mkdir(this.attachmentsDir, { recursive: true });
-    let raw: string;
-    try {
-      raw = await readFile(this.stateFile, 'utf8');
-    } catch {
-      return; // 首次启动没有状态文件
-    }
-    try {
-      const state = JSON.parse(raw) as PersistedState;
-      this.devices = state.devices ?? [];
-      this.attachments = new Map(Object.entries(state.attachments ?? {}));
-      if (state.server) this.server.restoreSnapshot(state.server);
-    } catch (err) {
-      // 状态文件损坏：隔离留档并告警，绝不静默当作空状态——否则设备令牌、
-      // 变更日志与附件索引全部丢失，客户端只会看到莫名的 401 和全量重推
-      const quarantine = `${this.stateFile}.corrupt-${Date.now()}`;
-      await rename(this.stateFile, quarantine).catch(() => undefined);
-      console.error(
-        `[sync-server] 状态文件损坏，已隔离到 ${quarantine}（可人工恢复设备令牌/变更日志）。` +
-          `服务以空状态启动。原因：${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
+    await this.blobs.ensure?.();
+    const state = await this.stateBackend.load();
+    if (!state) return;
+    this.devices = state.devices ?? [];
+    this.attachments = new Map(Object.entries(state.attachments ?? {}));
+    if (state.server) this.server.restoreSnapshot(state.server);
   }
 
   async save(): Promise<void> {
-    // 串行化 + 临时文件原子替换（CR07）：前序失败不得毒化队列——本次错误
-    // 返回调用方，链路本身恢复，故障解除后下一次保存可成功
+    // 串行化（CR07）：前序失败不得毒化队列——本次错误返回调用方，链路本身
+    // 恢复，故障解除后下一次保存可成功。原子性由 state backend 保证。
     const run = this.saving.catch(() => undefined).then(() => this.doSave());
     this.saving = run;
     await run;
@@ -117,9 +108,7 @@ export class SyncStore {
       server: this.server.serialize(),
       attachments: Object.fromEntries(this.attachments),
     };
-    const tmp = `${this.stateFile}.tmp-${process.pid}-${Date.now()}`;
-    await writeFile(tmp, JSON.stringify(state, null, 2), 'utf8');
-    await rename(tmp, this.stateFile);
+    await this.stateBackend.save(state);
   }
 
   // ---------- 设备（SYNC-01 最小版：令牌即身份；用户账号体系属后续） ----------
@@ -174,8 +163,7 @@ export class SyncStore {
       this.staged.delete(uploadToken);
       throw new HashMismatchError();
     }
-    await mkdir(this.attachmentsDir, { recursive: true });
-    await writeFile(join(this.attachmentsDir, hash), entry.buf);
+    await this.blobs.put(hash, entry.buf);
     this.attachments.set(hash, { size: entry.buf.length, committedAt: Date.now() });
     this.staged.delete(uploadToken);
     return { attachmentId: hash, size: entry.buf.length };
@@ -186,8 +174,8 @@ export class SyncStore {
   }
 
   /** 读取已提交的附件字节（下载路由用；hash 须先经 64 位十六进制校验）。 */
-  async readAttachment(hash: string): Promise<Buffer> {
-    return readFile(join(this.attachmentsDir, hash));
+  async readAttachment(hash: string): Promise<Uint8Array> {
+    return this.blobs.get(hash);
   }
 
   // ---------- 附件 GC（P3）：清理不再被任何存活文档引用的附件 ----------
@@ -228,7 +216,7 @@ export class SyncStore {
       if (record.committedAt > cutoff) continue;
       this.attachments.delete(hash);
       deleted.push(hash);
-      await unlink(join(this.attachmentsDir, hash)).catch(() => undefined);
+      await this.blobs.delete(hash);
     }
     return { scanned, deleted, kept: scanned - deleted.length };
   }

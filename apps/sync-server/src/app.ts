@@ -20,6 +20,8 @@ export interface BuildServerOptions {
 const PUBLIC_ROUTES = ['/v1/health', '/v1/devices/register'];
 /** 管理路由前缀：用管理令牌鉴权（与设备令牌互不通用） */
 const ADMIN_PREFIX = '/v1/admin/';
+/** 变更日志自动压缩阈值（P3）：超过即收敛到保留窗口（合成快照保证慢客户端可重建） */
+const AUTO_COMPACT_LOG_ENTRIES = 20_000;
 
 /** 常数时间字符串比较（哈希后比较，规避长度泄露）。 */
 function tokensEqual(a: string, b: string): boolean {
@@ -160,6 +162,16 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
       }
     }
     await store.save();
+    // 日志压缩（P3）：超过阈值即收敛（合成快照保证游标落后的客户端可重建）。
+    // 放在 save 之后：压缩产生的 logOffset 变化由本次保存落盘。
+    if (store.server.logLength() >= AUTO_COMPACT_LOG_ENTRIES) {
+      try {
+        const compaction = store.server.compactLog();
+        if (compaction.trimmed > 0) await store.save();
+      } catch (err) {
+        request.log.warn({ err }, '日志压缩失败（不影响本次操作）');
+      }
+    }
     return result;
   });
 
@@ -251,6 +263,14 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
     const result = await store.gcAttachments();
     if (result.deleted.length > 0) await store.save();
     return result;
+  });
+
+  app.post('/v1/admin/log/compact', async (request) => {
+    const body = (request.body ?? {}) as { keepEntries?: number };
+    const keepEntries = typeof body.keepEntries === 'number' && body.keepEntries > 0 ? body.keepEntries : undefined;
+    const result = store.server.compactLog(keepEntries ? { keepEntries } : undefined);
+    if (result.trimmed > 0) await store.save();
+    return { ...result, logLength: store.server.logLength() };
   });
 
   app.get('/v1/admin/stats', async () => {

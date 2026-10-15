@@ -50,6 +50,8 @@ export interface SyncServerSnapshot {
   tombstones: string[];
   log: ServerChange[];
   seen: Array<[string, OpResult]>;
+  /** 已压缩掉的日志前缀条数（游标是虚拟下标；缺省 0 兼容旧快照） */
+  logOffset?: number;
 }
 
 export interface ServerChange {
@@ -94,6 +96,8 @@ export class InMemorySyncServer {
   private tombstones = new Set<string>();
   private log: ServerChange[] = [];
   private seen = new Map<string, OpResult>(); // operationId -> 首次结果（幂等）
+  /** 已压缩掉的日志前缀条数：游标是虚拟下标，内部下标 = 虚拟 - logOffset */
+  private logOffset = 0;
 
   /** 版本号按文档递增：baseRevision 是文档级基线，不是全局日志序号。 */
   private bumpRevision(documentId: string): number {
@@ -221,6 +225,7 @@ export class InMemorySyncServer {
       tombstones: [...this.tombstones],
       log: this.log,
       seen: [...this.seen.entries()],
+      logOffset: this.logOffset,
     };
   }
 
@@ -232,15 +237,74 @@ export class InMemorySyncServer {
     this.tombstones = new Set(snapshot.tombstones);
     this.log = snapshot.log;
     this.seen = new Map(snapshot.seen);
+    this.logOffset = snapshot.logOffset ?? 0;
   }
 
-  /** 按游标拉取变化；cursor 为日志下标的字符串编码。 */
+  /** 当前日志条数（内部下标尺度；压缩自动触发用）。 */
+  logLength(): number {
+    return this.log.length;
+  }
+
+  /**
+   * 压缩变更日志（P3）：日志超过 keepEntries 时丢弃最旧前缀，并在窗口起点
+   * 插入「合成全量快照」——全部存活文档的 upsert + 全部墓碑的 delete。
+   * 游标落后到压缩点之前的客户端会被夹取到窗口起点，凭快照即可完整重建；
+   * 引擎对重放幂等（内容一致只推进版本、本地无修改才覆盖、双方修改保留副本），
+   * 快照的 deviceId 留空（不属于任何设备，不会被回声跳过）。
+   * seen 幂等记忆同步封顶（极旧条目重放的副作用被引擎按版本幂等吸收）。
+   */
+  compactLog(options: { keepEntries?: number } = {}): { trimmed: number; snapshotEntries: number } {
+    const keep = Math.max(1, options.keepEntries ?? 5000);
+    if (this.log.length <= keep) return { trimmed: 0, snapshotEntries: 0 };
+    const drop = this.log.length - keep;
+    const snapshot: ServerChange[] = [];
+    for (const [documentId, content] of this.contents) {
+      const attachmentHash = content.startsWith(ATTACHMENT_REF_PREFIX)
+        ? content.slice(ATTACHMENT_REF_PREFIX.length)
+        : undefined;
+      snapshot.push({
+        documentId,
+        revision: this.revisions.get(documentId) ?? 0,
+        operationId: null,
+        type: 'upsert',
+        deleted: false,
+        ...(attachmentHash !== undefined ? { attachmentHash } : { content }),
+      });
+    }
+    for (const documentId of this.tombstones) {
+      snapshot.push({
+        documentId,
+        revision: this.revisions.get(documentId) ?? 0,
+        operationId: null,
+        type: 'delete',
+        deleted: true,
+      });
+    }
+    this.log = [...snapshot, ...this.log.slice(drop)];
+    this.logOffset += drop;
+    const SEEN_CAP = 50_000;
+    if (this.seen.size > SEEN_CAP) {
+      let removed = 0;
+      for (const key of this.seen.keys()) {
+        if (removed >= this.seen.size - SEEN_CAP) break;
+        this.seen.delete(key);
+        removed += 1;
+      }
+    }
+    return { trimmed: drop, snapshotEntries: snapshot.length };
+  }
+
+  /**
+   * 按游标拉取变化；cursor 为日志虚拟下标的字符串编码。游标落后于压缩窗口
+   * 时夹取到窗口起点（起点是合成快照，见 compactLog）。
+   */
   listChanges(cursor = '0', limit = 100): ChangePage {
-    const start = Number.parseInt(cursor, 10) || 0;
+    const virtual = Number.parseInt(cursor, 10) || 0;
+    const start = Math.max(0, virtual - this.logOffset);
     const slice = this.log.slice(start, start + limit);
     const end = start + slice.length;
     return {
-      cursor: String(end),
+      cursor: String(end + this.logOffset),
       changes: slice,
       hasMore: end < this.log.length,
     };
