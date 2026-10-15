@@ -28,6 +28,11 @@
 
 ### P2（计划书内里程碑）
 - [ ] 移动端容器决策（ADR-0002 停止/切换条件；`lib.rs` 已按 mobile 入口模式编写）
+  - [x] **调研完成**（2026-10-15，`docs/mobile-container-research-2026-10-15.md`）：维持 Tauri 优先；
+    键盘 insets 是唯一容器级缺口（tauri#10631 open，有成型 workaround）；iOS 构建必须 Mac
+    （Android 在本机先行）；停止/切换条件已具体化为 4 条可判定条款（调研文档 §5）。
+    剩余：Android SDK/NDK 安装 → `tauri android init` → bootstrap.ts 移动应用工作区分支 →
+    真机 8 项清单（先测软键盘遮挡）；iOS 等 Mac。
 - [ ] AI 实现（`ai-adapter` 契约就绪：最小上下文、显式授权、freshness、diff 接受）
 - [ ] 语法样本集 28 → ≥100（`pnpm gen:fixtures`，新增需同步补渲染断言）
 - [ ] 万篇检索索引（SEARCH-02，`WorkspaceSearcher` 接口不变）

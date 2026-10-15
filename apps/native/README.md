@@ -31,6 +31,8 @@ pnpm gen:icons   # 根目录执行；正式发布请用 tauri icon 生成完整�
 
 输入法组合输入、长按选区、撤销、软键盘遮挡、滚动跟随、文件导入导出、分享入口、切后台恢复。本目录的 `lib.rs` 已按 mobile 入口模式编写（`tauri::mobile_entry_point`），可直接 `tauri android init` / `tauri ios init`。
 
+容器决策调研（2026-10-15，维持 Tauri 优先、键盘 insets 为唯一容器级缺口、iOS 需 Mac）见 `docs/mobile-container-research-2026-10-15.md`；注意 `bootstrap.ts` 的 Tauri 分支在移动端须改为应用工作区（dialog 插件移动端不支持文件夹选择）。
+
 ## 已知边界
 
 - **本机工具链验证记录（2026-10-15，Windows 11 + Rust 1.99 MSVC 工具链）**：

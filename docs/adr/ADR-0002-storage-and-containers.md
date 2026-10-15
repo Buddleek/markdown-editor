@@ -37,6 +37,21 @@
 - 出现无法在验证预算内稳定解决的阻断问题时：记录复现与成本 → 切换容器 / 先降级源码模式 /
   调整发布范围，不得把问题留到上架前。
 
+## 调研记录（2026-10-15，桌面静态调研）
+
+详见 `docs/mobile-container-research-2026-10-15.md`。要点：
+
+- **决策维持不变**。8 项验证清单中 IME/选区/撤销/滚动跟随等主体属 WebView/内核层，
+  两容器同为系统 WebView + 同一 CodeMirror 6，换壳零增益（「换壳不修复 WebView 输入问题」成立）；
+- 唯一显著的容器级缺口是**软键盘遮挡**：tauri#10631（visualViewport 不随键盘调整）至今 open，
+  但有成型 workaround（Android ≤SDK34 `adjustResize`；SDK 35+ MainActivity insets 补丁；
+  iOS 社区键盘插件）——归因「容器桥接」，应用内可修，不构成切换理由；
+- **iOS 构建必须 macOS**（两容器共有约束）：真机验证从第 1–2 周预算中拆出、独立排期，
+  Android 在本机 Windows 先行；PWA（应用工作区）为现成的最低可交付兜底；
+- 上面的停止/切换条件已具体化为 4 条可判定条款（调研文档 §5），真机验证时按条判定；
+- 已知集成前置项：`bootstrap.ts` 的 Tauri 分支在移动端必须改为应用工作区
+  （dialog 插件移动端不支持文件夹选择），先于真机清单执行。
+
 ## 验证记录（2026-10-13，Windows 桌面）
 
 - Rust 1.97（`x86_64-pc-windows-gnu`）：`cargo check` 通过（tauri 2.12 / tao / webview2-com 全依赖树），
