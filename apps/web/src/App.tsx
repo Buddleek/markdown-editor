@@ -9,6 +9,8 @@ import { EditorPane } from './components/EditorPane.js';
 import { OutlinePanel } from './components/OutlinePanel.js';
 import { StatusBar } from './components/StatusBar.js';
 import { DeleteConfirm, HistoryDialog, PathDialog, SettingsDialog, suggestNewPath } from './components/dialogs.js';
+import { AiDialog } from './components/AiDialog.js';
+import { isAiConfigured } from './lib/settings.js';
 import { ConflictDialog, type ConflictItem } from './components/ConflictDialog.js';
 import { useAutoSync } from './lib/use-auto-sync.js';
 import { registerServiceWorker, applyUpdateAndReload } from './lib/pwa.js';
@@ -19,7 +21,8 @@ type DialogState =
   | { kind: 'rename'; path: string }
   | { kind: 'settings' }
   | { kind: 'history'; path: string }
-  | { kind: 'delete'; path: string };
+  | { kind: 'delete'; path: string }
+  | { kind: 'ai' };
 
 export function App() {
   const w = useWorkspace();
@@ -69,7 +72,17 @@ export function App() {
         onDeleteFile={(path) => setDialog({ kind: 'delete', path })}
       />
       <div className="main">
-        <Toolbar onSettings={() => setDialog({ kind: 'settings' })} onHistory={() => w.activePath && setDialog({ kind: 'history', path: w.activePath })} />
+        <Toolbar
+          onSettings={() => setDialog({ kind: 'settings' })}
+          onHistory={() => w.activePath && setDialog({ kind: 'history', path: w.activePath })}
+          onAi={() => {
+            if (!isAiConfigured()) {
+              toast.show('AI 默认关闭：请先在设置中配置服务地址与模型', { kind: 'info' });
+              return;
+            }
+            setDialog({ kind: 'ai' });
+          }}
+        />
         <TabBar />
         {w.activeDoc && w.activePath ? (
           <div className="content">
@@ -167,6 +180,7 @@ export function App() {
       )}
       {dialog.kind === 'history' && <HistoryDialog path={dialog.path} onClose={() => setDialog({ kind: 'none' })} />}
       {dialog.kind === 'delete' && <DeleteConfirm path={dialog.path} onCancel={() => setDialog({ kind: 'none' })} />}
+      {dialog.kind === 'ai' && <AiDialog onClose={() => setDialog({ kind: 'none' })} />}
       {conflicts && conflicts.length > 0 && <ConflictDialog conflicts={conflicts} onClose={() => setConflicts(null)} />}
     </div>
   );

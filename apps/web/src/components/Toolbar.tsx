@@ -17,7 +17,7 @@ import {
 } from '../lib/format.js';
 import { exportDocHtml, exportDocMarkdown, exportWorkspaceZip } from '../lib/export.js';
 
-export function Toolbar({ onSettings, onHistory }: { onSettings: () => void; onHistory: () => void }) {
+export function Toolbar({ onSettings, onHistory, onAi }: { onSettings: () => void; onHistory: () => void; onAi: () => void }) {
   const w = useWorkspace();
   const { resolved, setMode } = useTheme();
   const toast = useToast();
@@ -64,6 +64,7 @@ export function Toolbar({ onSettings, onHistory }: { onSettings: () => void; onH
       <button type="button" className="tool-btn" disabled={disabled} aria-label="无序列表" onClick={run(toggleBulletList)}>列表</button>
       <button type="button" className="tool-btn" disabled={disabled} aria-label="任务列表" onClick={run(toggleTaskList)}>任务</button>
       <button type="button" className="tool-btn" disabled={disabled} aria-label="插入链接" onClick={run(insertLink)}>链接</button>
+      <button type="button" className="tool-btn" disabled={disabled} aria-label="AI 助手（改写/摘要/翻译/结构建议）" onClick={onAi}>AI</button>
 
       <div className="tabbar-spacer" />
 

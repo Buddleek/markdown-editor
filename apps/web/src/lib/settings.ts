@@ -49,6 +49,57 @@ export function applySettings(settings: AppSettings): void {
   document.documentElement.style.setProperty('--editor-line-height', String(settings.editorLineHeight));
 }
 
+// ---------- AI 设置（v1.x，默认关闭：endpoint 与 model 均配置后才可用） ----------
+// API 密钥属敏感值，经凭据存储（credentials.ts，key='aiApiKey'），
+// 不落在本 JSON 里。AI 默认不发送任何内容：每次调用前都有显式授权。
+
+import { getSecret, removeSecret, setSecret } from './credentials.js';
+
+export interface AiSettings {
+  /** OpenAI 兼容服务根地址或完整 chat/completions 地址 */
+  endpoint: string;
+  model: string;
+}
+
+const AI_SETTINGS_KEY = 'md-editor.ai';
+
+export function loadAiSettings(): AiSettings {
+  try {
+    const raw = localStorage.getItem(AI_SETTINGS_KEY);
+    if (!raw) return { endpoint: '', model: '' };
+    const parsed = JSON.parse(raw) as Partial<AiSettings>;
+    return {
+      endpoint: typeof parsed.endpoint === 'string' ? parsed.endpoint : '',
+      model: typeof parsed.model === 'string' ? parsed.model : '',
+    };
+  } catch {
+    return { endpoint: '', model: '' };
+  }
+}
+
+export function saveAiSettings(settings: AiSettings): void {
+  try {
+    localStorage.setItem(AI_SETTINGS_KEY, JSON.stringify(settings));
+  } catch {
+    // 写入失败不阻塞
+  }
+}
+
+export function getAiApiKey(): string {
+  return getSecret('aiApiKey') ?? '';
+}
+
+export function setAiApiKey(key: string): void {
+  if (key) setSecret('aiApiKey', key);
+  else removeSecret('aiApiKey');
+}
+
+/** AI 是否已配置（默认关闭：缺一项即视为未启用）。 */
+export function isAiConfigured(): boolean {
+  const s = loadAiSettings();
+  return s.endpoint.trim() !== '' && s.model.trim() !== '';
+}
+
 // ---------- 同步设置（M4 客户端） ----------
 // 设备令牌经 credentials.ts 凭据存储保存（浏览器 localStorage 独立键 /
 // 桌面应用数据目录凭据文件），不再与普通设置同存于本 JSON；旧版本遗留

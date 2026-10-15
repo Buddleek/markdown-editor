@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Button, ConfirmDialog, Modal, useToast } from '@md/ui';
 import { basename, normalizePath, uniquePath } from '@md/workspace-core';
 import { getStorageEstimate } from '../bootstrap.js';
-import { applySettings, loadSettings, loadSyncSettings, saveSettings, saveSyncSettings, clearSyncSettings, type AppSettings, type SyncSettings } from '../lib/settings.js';
+import { applySettings, getAiApiKey, loadAiSettings, loadSettings, loadSyncSettings, saveAiSettings, saveSettings, saveSyncSettings, setAiApiKey, clearSyncSettings, type AiSettings, type AppSettings, type SyncSettings } from '../lib/settings.js';
 import { runSync } from '../lib/sync-adapter.js';
 import { useWorkspace } from '../state/workspace.js';
 
@@ -69,6 +69,8 @@ export function SettingsDialog(props: { onClose: () => void; onConflicts?: (conf
   const [deviceName, setDeviceName] = useState(sync?.deviceName ?? '这台设备');
   const [inviteCode, setInviteCode] = useState('');
   const [syncBusy, setSyncBusy] = useState(false);
+  const [ai, setAi] = useState<AiSettings>(() => loadAiSettings());
+  const [aiApiKey, setAiApiKeyState] = useState(() => getAiApiKey());
   /** 工作区里尚未处理的云端冲突副本（「xx (云端-N).md」），供差异视图重新打开 */
   const [cloudCopies, setCloudCopies] = useState<Array<{ path: string; conflictPath: string }>>([]);
 
@@ -99,6 +101,13 @@ export function SettingsDialog(props: { onClose: () => void; onConflicts?: (conf
     const next: SyncSettings = { ...sync, ...patch };
     saveSyncSettings(next);
     setSync(next);
+  };
+
+  /** 更新 AI 服务配置并持久化（密钥走凭据存储，不在本 JSON） */
+  const updateAi = (patch: Partial<AiSettings>) => {
+    const next = { ...ai, ...patch };
+    saveAiSettings(next);
+    setAi(next);
   };
 
   useEffect(() => {
@@ -147,6 +156,49 @@ export function SettingsDialog(props: { onClose: () => void; onConflicts?: (conf
       <hr style={{ border: 'none', borderTop: '1px solid var(--border)', margin: '14px 0' }} />
 
       {/* ===== 同步（M4 客户端：手动 + 可选自动后台） ===== */}
+      <div className="form-inline" style={{ borderBottom: 'none' }}>
+        <label style={{ fontWeight: 600 }}>AI 助手（默认关闭）</label>
+      </div>
+      <p className="form-hint">
+        配置 OpenAI 兼容服务后，工具栏「AI」可用。使用时只发送选中的文本与指令（默认不发送整篇文档），
+        每次发送前都会明示范围并要求确认；结果先以差异呈现，接受前校验文档未变化。密钥保存在凭据存储。
+      </p>
+      <div className="form-inline">
+        <label htmlFor="ai-endpoint">服务地址（OpenAI 兼容）</label>
+        <input
+          id="ai-endpoint"
+          type="text"
+          value={ai.endpoint}
+          style={{ width: 260 }}
+          placeholder="https://api.openai.com"
+          onChange={(e) => updateAi({ endpoint: e.target.value })}
+        />
+      </div>
+      <div className="form-inline">
+        <label htmlFor="ai-model">模型</label>
+        <input
+          id="ai-model"
+          type="text"
+          value={ai.model}
+          style={{ width: 260 }}
+          placeholder="例：gpt-4o-mini"
+          onChange={(e) => updateAi({ model: e.target.value })}
+        />
+      </div>
+      <div className="form-inline">
+        <label htmlFor="ai-api-key">API 密钥（本地免鉴权服务可留空）</label>
+        <input
+          id="ai-api-key"
+          type="password"
+          value={aiApiKey}
+          style={{ width: 260 }}
+          onChange={(e) => {
+            setAiApiKey(e.target.value);
+            setAiApiKeyState(e.target.value);
+          }}
+        />
+      </div>
+
       <div className="form-inline" style={{ borderBottom: 'none' }}>
         <label style={{ fontWeight: 600 }}>跨设备同步</label>
       </div>

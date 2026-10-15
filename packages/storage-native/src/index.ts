@@ -347,10 +347,11 @@ export class WorkspaceCancelledError extends Error {
 }
 
 /**
- * 桌面凭据存储（同步设备令牌，计划书 7.2 v1）：
- * appDataDir/sync-credentials.json 单文件。独立于 WebView 站点数据——
- * 清理浏览器数据不影响；文件随用户配置目录 ACL 保护。
+ * 桌面凭据存储（同步设备令牌、AI API 密钥等，计划书 7.2）：
+ * appDataDir/sync-credentials.json 单文件，按 key 分条。独立于 WebView
+ * 站点数据——清理浏览器数据不影响；文件随用户配置目录 ACL 保护。
  * 系统凭据库（keyring/stronghold）迁移时仅替换本实现内部。
+ * 旧版单令牌格式（{token}）读取兼容：视为 secrets.token。
  */
 export class TauriCredentialStore implements CredentialStore {
   readonly kind = 'native' as const;
@@ -359,25 +360,43 @@ export class TauriCredentialStore implements CredentialStore {
     return join(await appDataDir(), 'sync-credentials.json');
   }
 
-  async load(): Promise<string | null> {
+  private async readAll(): Promise<Record<string, string>> {
     try {
       const file = await this.file();
-      if (!(await fs.exists(file))) return null;
-      const parsed = JSON.parse(new TextDecoder().decode(await fs.readFile(file))) as { token?: string };
-      return typeof parsed.token === 'string' ? parsed.token : null;
+      if (!(await fs.exists(file))) return {};
+      const parsed = JSON.parse(new TextDecoder().decode(await fs.readFile(file))) as {
+        token?: string;
+        secrets?: Record<string, string>;
+      };
+      const secrets = { ...(parsed.secrets ?? {}) };
+      if (typeof parsed.token === 'string' && secrets.token === undefined) secrets.token = parsed.token;
+      return secrets;
     } catch {
-      return null;
+      return {};
     }
   }
 
-  async save(token: string): Promise<void> {
+  private async writeAll(secrets: Record<string, string>): Promise<void> {
     const file = await this.file();
-    await fs.writeFile(file, new TextEncoder().encode(JSON.stringify({ token })));
+    await fs.writeFile(file, new TextEncoder().encode(JSON.stringify({ secrets })));
   }
 
-  async remove(): Promise<void> {
-    const file = await this.file();
-    if (await fs.exists(file)) await fs.remove(file);
+  async load(key: string): Promise<string | null> {
+    const secrets = await this.readAll();
+    return secrets[key] ?? null;
+  }
+
+  async save(key: string, value: string): Promise<void> {
+    const secrets = await this.readAll();
+    secrets[key] = value;
+    await this.writeAll(secrets);
+  }
+
+  async remove(key: string): Promise<void> {
+    const secrets = await this.readAll();
+    if (secrets[key] === undefined) return;
+    delete secrets[key];
+    await this.writeAll(secrets);
   }
 }
 
