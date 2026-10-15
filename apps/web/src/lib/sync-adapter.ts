@@ -33,23 +33,66 @@ export function workspaceAsSyncSource(ws: WorkspaceService): SyncFileSource {
 
 /**
  * 执行一次同步；返回报告。
- * 互斥：同一时刻只允许一个同步在执行（自动后台与手动入口共用）；
- * 已有同步在跑时返回 null，调用方应安静跳过而不是排队或报错。
- * 抛出的错误由调用方提示。
+ * 互斥：同一时刻只允许一个同步在执行（自动后台与手动入口共用），且互斥是
+ * **跨标签页**的（Web Locks API，同源共享）；已有同步在跑时返回 null，
+ * 调用方应安静跳过而不是排队或报错。抛出的错误由调用方提示。
  */
+const SYNC_LOCK_NAME = 'md-editor-sync';
+
+/** Web Locks 的最小结构类型（lib.dom 版本差异下保持自包含）。 */
+interface SyncLockManager {
+  request<R>(
+    name: string,
+    options: { ifAvailable: true },
+    callback: (lock: unknown | null) => Promise<R>,
+  ): Promise<R>;
+}
+
+function syncLockManager(): SyncLockManager | null {
+  if (typeof navigator === 'undefined') return null;
+  return (navigator as { locks?: SyncLockManager }).locks ?? null;
+}
+
 let syncInFlight = false;
 
 export function isSyncRunning(): boolean {
   return syncInFlight;
 }
 
+/**
+ * 同步互斥执行：优先 Web Locks（跨标签页，ifAvailable 非阻塞）；
+ * 环境不支持时退回进程内布尔（单标签页语义，与历史行为一致）。
+ * work 结果原样返回；锁不可得时返回 null。isSyncRunning 在两条路径下都成立。
+ */
+export async function runWithSyncMutex(work: () => Promise<SyncReport | null>): Promise<SyncReport | null> {
+  const locks = syncLockManager();
+  if (!locks) {
+    if (syncInFlight) return null;
+    syncInFlight = true;
+    try {
+      return await work();
+    } finally {
+      syncInFlight = false;
+    }
+  }
+  return locks.request(SYNC_LOCK_NAME, { ifAvailable: true }, async (lock) => {
+    if (!lock) return null;
+    // 同标签页重入兜底：个别实现的同刻双请求可能双双获得锁
+    if (syncInFlight) return null;
+    syncInFlight = true;
+    try {
+      return await work();
+    } finally {
+      syncInFlight = false;
+    }
+  });
+}
+
 export async function runSync(
   ws: WorkspaceService,
   options: { serverUrl: string; deviceId: string; token: string },
 ): Promise<SyncReport | null> {
-  if (syncInFlight) return null;
-  syncInFlight = true;
-  try {
+  return runWithSyncMutex(async () => {
     const client = new SyncHttpClient(options.serverUrl, options.token);
     // SyncHttpClient.uploadAttachment 带 hash 参数（三段式），在此适配为
     // 传输接口的 uploadAttachment(bytes)（哈希本地计算）
@@ -66,7 +109,5 @@ export async function runSync(
     };
     const engine = new WorkspaceSyncEngine(workspaceAsSyncSource(ws), transport, options.deviceId);
     return await engine.syncNow();
-  } finally {
-    syncInFlight = false;
-  }
+  });
 }
