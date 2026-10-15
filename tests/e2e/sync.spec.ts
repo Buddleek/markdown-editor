@@ -147,7 +147,7 @@ test('多设备同步：推送 → 拉取 → 双端修改冲突 → 差异视�
   const syncB1 = await syncNow(pageB);
   expect(syncB1).toContain('拉取 1'); // A 的共享稿（种子文档双端同内容，冲突副本不计拉取）
   await openDoc(pageB, DOC);
-  await expect(pageB.locator('.preview-body')).toContainText('A 的第一版', { timeout: 10_000 });
+  await expect(pageB.locator('.cm-content')).toContainText('A 的第一版', { timeout: 10_000 });
   await typeIntoEditor(pageB, '\nB 的修改');
   const syncB2 = await syncNow(pageB);
   // 除本稿外，首轮种子文档的冲突副本此时也会作为新文件推送
@@ -176,8 +176,9 @@ test('多设备同步：推送 → 拉取 → 双端修改冲突 → 差异视�
   await dialog.getByRole('button', { name: '采用云端版本' }).click({ timeout: 15_000 });
   await expect(dialog.locator('.modal-body')).toContainText('全部处理完成');
   await dialog.getByRole('button', { name: '完成' }).click({ timeout: 10_000 });
-  await expect(pageA.locator('.preview-body')).toContainText('B 的修改', { timeout: 10_000 });
-  await expect(pageA.locator('.preview-body')).not.toContainText('A 的并发修改');
+  // 会话已按云端版本重载；短文档整体在视口内，直接断言编辑器内容
+  await expect(pageA.locator('.cm-content')).toContainText('B 的修改', { timeout: 10_000 });
+  await expect(pageA.locator('.cm-content')).not.toContainText('A 的并发修改');
 
   // ---------- 收敛：A 再同步零冲突；B 拉取后内容一致 ----------
   // 冲突同步的设置对话框仍开着；syncNow 自确保对话框打开，不要再点被
@@ -188,7 +189,7 @@ test('多设备同步：推送 → 拉取 → 双端修改冲突 → 差异视�
   const syncB3 = await syncNow(pageB);
   expect(syncB3).toContain('推送 0');
   await pageB.locator('.tree-label', { hasText: '共享.md' }).first().click();
-  await expect(pageB.locator('.preview-body')).toContainText('B 的修改');
+  await expect(pageB.locator('.cm-content')).toContainText('B 的修改');
 
   await ctxA.close();
   await ctxB.close();

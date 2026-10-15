@@ -26,9 +26,9 @@ test('导出工作区 ZIP → 导入恢复 roundtrip', async ({ page }) => {
 
   // 树中出现冲突改名副本（notes/欢迎.md → notes/欢迎 (1).md）
   await expect(page.locator('.tree-label', { hasText: '欢迎 (1).md' })).toBeVisible();
-  // 原文档仍在且内容未被覆盖
+  // 原文档仍在且内容未被覆盖（首行标题，光标默认在文档头部，直接可见）
   await page.locator('.tree-label', { hasText: '欢迎.md' }).first().click();
-  await expect(page.locator('.preview-body')).toContainText('欢迎使用 Markdown 编辑器', { timeout: 10_000 });
+  await expect(page.locator('.cm-content')).toContainText('欢迎使用 Markdown 编辑器', { timeout: 10_000 });
   // 附件目录也被恢复
   await expect(page.locator('.tree-label', { hasText: 'GFM 语法示例 (1).md' })).toBeVisible();
 });

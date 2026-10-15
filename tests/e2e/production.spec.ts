@@ -72,23 +72,26 @@ test('生产产物：CSP 就位，网络图片授权前零请求、授权后可�
   await editor.click();
   await page.keyboard.press('Control+End');
   await page.keyboard.type('\n![](https://review.invalid/allowed.svg)\n');
+  // 光标上移两行离开图片行：渲染为图片 widget（网络图片默认拦截占位）
+  await page.keyboard.press('ArrowUp');
+  await page.keyboard.press('ArrowUp');
 
   // 默认拦截占位出现；给出异步窗口后仍零请求
-  await expect(page.locator('.preview-body .img-blocked', { hasText: '网络图片已拦截' })).toBeVisible({
+  await expect(page.locator('.cm-md-image-tip', { hasText: '网络图片已拦截' })).toBeVisible({
     timeout: 10_000,
   });
   await page.waitForTimeout(600);
   expect(allowedRequests).toBe(0);
 
   // 用户允许后：请求发出且图片可见（不被 CSP 拦截）
-  await page.locator('.preview-body .img-blocked button', { hasText: '本次加载' }).click();
+  await page.locator('.cm-md-image button', { hasText: '本次加载' }).click();
   await expect
     .poll(() => allowedRequests, { timeout: 10_000 })
     .toBe(1);
-  await expect(page.locator('.preview-body img[src*="review.invalid"]')).toBeVisible();
+  await expect(page.locator('.cm-md-image img[src*="review.invalid"]')).toBeVisible();
   await expect
     .poll(async () =>
-      page.locator('.preview-body img[src*="review.invalid"]').evaluate((el: HTMLImageElement) => el.naturalWidth),
+      page.locator('.cm-md-image img[src*="review.invalid"]').evaluate((el: HTMLImageElement) => el.naturalWidth),
     )
     .toBe(16);
 });

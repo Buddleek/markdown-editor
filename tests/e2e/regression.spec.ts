@@ -5,8 +5,8 @@ import { expect, test, type Page } from '@playwright/test';
  * 每个 R 编号对应报告中的复现场景与验收条件。
  *
  * 断言注意：CodeMirror 6 是虚拟滚动，.cm-content 的 DOM 只包含视口附近
- * 的行——对文档末尾内容不得使用编辑器 textContent 断言。内容验证一律用
- * 预览（完整渲染）与 IndexedDB（落盘事实）。
+ * 的行——对文档末尾内容不得直接使用编辑器 textContent 断言；先 editorGoToEnd
+ * 把光标滚到末尾再断言。内容验证一律用编辑器视口与 IndexedDB（落盘事实）。
  */
 
 const WELCOME = '欢迎.md';
@@ -23,6 +23,13 @@ async function editorTypeAtEnd(page: Page, text: string) {
   await editor.click();
   await page.keyboard.press('Control+End');
   await page.keyboard.type(text);
+}
+
+/** 光标移到文档末尾（虚拟滚动下让末尾行进入 DOM 以便断言）。 */
+async function editorGoToEnd(page: Page) {
+  const editor = page.locator('.cm-content');
+  await editor.click();
+  await page.keyboard.press('Control+End');
 }
 
 async function waitForSaved(page: Page) {
@@ -50,31 +57,34 @@ async function readDocFromDb(page: Page, path: string): Promise<string> {
   }, path);
 }
 
-test('R01 关闭重开后再编辑可正常保存（预览/状态/落盘一致）', async ({ page }) => {
+test('R01 关闭重开后再编辑可正常保存（编辑器/状态/落盘一致）', async ({ page }) => {
   await openWelcome(page);
 
   // 第一轮：编辑并确认保存
   await editorTypeAtEnd(page, '\nR01_MARKER_BEFORE_CLOSE');
   await waitForSaved(page);
-  await expect(page.locator('.preview-body')).toContainText('R01_MARKER_BEFORE_CLOSE', { timeout: 10_000 });
+  await expect(page.locator('.cm-content')).toContainText('R01_MARKER_BEFORE_CLOSE', { timeout: 10_000 });
   expect(await readDocFromDb(page, WELCOME_PATH)).toContain('R01_MARKER_BEFORE_CLOSE');
 
   // 关闭再重开
   await closeTab(page, WELCOME_PATH);
   await expect(page.getByRole('button', { name: `关闭 ${WELCOME_PATH}` })).toBeHidden();
   await page.locator('.tree-label', { hasText: WELCOME }).first().click();
-  await expect(page.locator('.preview-body')).toContainText('R01_MARKER_BEFORE_CLOSE', { timeout: 10_000 });
+  await expect(page.locator('.cm-content')).toBeVisible();
+  await editorGoToEnd(page);
+  await expect(page.locator('.cm-content')).toContainText('R01_MARKER_BEFORE_CLOSE', { timeout: 10_000 });
 
   // 第二轮：重开后的编辑必须驱动当前会话（此前会复用绑定旧会话的状态而假报已保存）
   await editorTypeAtEnd(page, '\nR01_MARKER_AFTER_REOPEN');
-  await expect(page.locator('.preview-body')).toContainText('R01_MARKER_AFTER_REOPEN', { timeout: 10_000 });
+  await expect(page.locator('.cm-content')).toContainText('R01_MARKER_AFTER_REOPEN', { timeout: 10_000 });
   await waitForSaved(page);
 
   // 刷新重开：落盘内容包含两个标记
   await page.reload();
   await openWelcome(page);
-  await expect(page.locator('.preview-body')).toContainText('R01_MARKER_BEFORE_CLOSE', { timeout: 10_000 });
-  await expect(page.locator('.preview-body')).toContainText('R01_MARKER_AFTER_REOPEN', { timeout: 10_000 });
+  await editorGoToEnd(page);
+  await expect(page.locator('.cm-content')).toContainText('R01_MARKER_BEFORE_CLOSE', { timeout: 10_000 });
+  await expect(page.locator('.cm-content')).toContainText('R01_MARKER_AFTER_REOPEN', { timeout: 10_000 });
 });
 
 test('R02 自动保存触发前关闭标签不丢稿', async ({ page }) => {
@@ -88,7 +98,8 @@ test('R02 自动保存触发前关闭标签不丢稿', async ({ page }) => {
   await page.reload();
   await openWelcome(page);
   expect(await readDocFromDb(page, WELCOME_PATH)).toContain('R02_IMMEDIATE_CLOSE_MARKER');
-  await expect(page.locator('.preview-body')).toContainText('R02_IMMEDIATE_CLOSE_MARKER', { timeout: 10_000 });
+  await editorGoToEnd(page);
+  await expect(page.locator('.cm-content')).toContainText('R02_IMMEDIATE_CLOSE_MARKER', { timeout: 10_000 });
 });
 
 test('R02 变体：普通标签切换保留编辑现场', async ({ page }) => {
@@ -96,7 +107,8 @@ test('R02 变体：普通标签切换保留编辑现场', async ({ page }) => {
   await editorTypeAtEnd(page, '\nR02_SWITCH_TABS_MARKER');
   await page.locator('.tree-label', { hasText: 'GFM' }).first().click();
   await page.locator('.tree-label', { hasText: WELCOME }).first().click();
-  await expect(page.locator('.preview-body')).toContainText('R02_SWITCH_TABS_MARKER', { timeout: 10_000 });
+  await editorGoToEnd(page);
+  await expect(page.locator('.cm-content')).toContainText('R02_SWITCH_TABS_MARKER', { timeout: 10_000 });
 });
 
 test('R09 删除未保存文档：原路径不再出现，回收站包含最新内容', async ({ page }) => {
@@ -152,19 +164,23 @@ test('R04 用户允许前远程图片请求数为零', async ({ page }) => {
 
   await openWelcome(page);
   await editorTypeAtEnd(page, '\n![](https://review.invalid/blocked.svg)\n');
-  await expect(page.locator('.preview-body .img-blocked', { hasText: '网络图片已拦截' })).toBeVisible({
+  // 光标上移两行离开图片所在行：该块回到渲染形态（网络图片默认拦截），
+  // 且保持在视口内可断言
+  await page.keyboard.press('ArrowUp');
+  await page.keyboard.press('ArrowUp');
+  await expect(page.locator('.cm-md-image-tip', { hasText: '网络图片已拦截' })).toBeVisible({
     timeout: 10_000,
   });
   // 给出异步窗口后仍不得有请求
   await page.waitForTimeout(500);
   expect(requestsBeforeConsent).toBe(0);
 
-  // 点击允许后才发起请求
-  await page.locator('.preview-body .img-blocked button', { hasText: '本次加载' }).click();
+  // 点击允许后才发起请求（widget 内按钮已隔离 mousedown，不会触发"回退源码"）
+  await page.locator('.cm-md-image button', { hasText: '本次加载' }).click();
   await expect
     .poll(() => requestsBeforeConsent, { timeout: 10_000 })
     .toBe(1);
-  await expect(page.locator('.preview-body img[src*="review.invalid"]')).toBeVisible();
+  await expect(page.locator('.cm-md-image img[src*="review.invalid"]')).toBeVisible();
 });
 
 test('R05 Mermaid 图表随主题切换重新渲染', async ({ page }) => {
@@ -177,21 +193,22 @@ test('R05 Mermaid 图表随主题切换重新渲染', async ({ page }) => {
   await expect(page.locator('.cm-content')).toBeVisible();
 
   await editorTypeAtEnd(page, ['```mermaid', 'graph TD', '  A[Alpha] --> B[Beta]', '```', ''].join('\n'));
-  await expect(page.locator('.preview-body .mermaid-diagram svg')).toBeVisible({ timeout: 30_000 });
+  // 收尾换行后光标已离开代码块：整块渲染为图表（懒加载 mermaid 运行时）
+  await expect(page.locator('.cm-content .mermaid-diagram svg')).toBeVisible({ timeout: 30_000 });
 
-  const svgLight = await page.locator('.preview-body .mermaid-diagram svg').innerHTML();
+  const svgLight = await page.locator('.cm-content .mermaid-diagram svg').innerHTML();
 
   // 切换深色主题：图表应基于保留的图源重渲染（配色变化）
   await page.getByRole('button', { name: '切换到深色主题' }).click();
   await expect
-    .poll(async () => page.locator('.preview-body .mermaid-diagram svg').innerHTML(), { timeout: 30_000 })
+    .poll(async () => page.locator('.cm-content .mermaid-diagram svg').innerHTML(), { timeout: 30_000 })
     .not.toBe(svgLight);
 
   // 切回浅色：应再次变化，且不残留重复节点
-  const svgDark = await page.locator('.preview-body .mermaid-diagram svg').innerHTML();
+  const svgDark = await page.locator('.cm-content .mermaid-diagram svg').innerHTML();
   await page.getByRole('button', { name: '切换到浅色主题' }).click();
   await expect
-    .poll(async () => page.locator('.preview-body .mermaid-diagram svg').innerHTML(), { timeout: 30_000 })
+    .poll(async () => page.locator('.cm-content .mermaid-diagram svg').innerHTML(), { timeout: 30_000 })
     .not.toBe(svgDark);
-  expect(await page.locator('.preview-body .mermaid-diagram').count()).toBe(1);
+  expect(await page.locator('.cm-content .mermaid-diagram').count()).toBe(1);
 });
