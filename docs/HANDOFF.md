@@ -12,7 +12,7 @@
   二进制附件 + 自动后台同步 + 冲突差异视图 + 同步后会话协调；**AI 改写端到端可用**
   （默认关闭：设置配 OpenAI 兼容服务 → 选区 → 显式授权 → diff 接受，密钥走凭据存储）；
   检索为**增量索引**（万篇规模，mtime/size 校验缓存 + 折叠全文门禁）。
-- **验证基线（全绿）**：`pnpm test` 204 个单测；`pnpm e2e` 11 个端到端（含多设备同步
+- **验证基线（全绿）**：`pnpm test` 214 个单测；`pnpm e2e` 11 个端到端（含多设备同步
   全链路与 AI 改写链路）；`pnpm typecheck`；`pnpm build`（13 包）。
 - **P2/P3 完成情况（2026-10-15 批次）**：
   - [x] 语法样本集 28 → **100**（`gen-syntax-fixtures.mjs` 生成 29–100 + 逐样本渲染断言
@@ -41,13 +41,15 @@
   维持 Tauri 优先；剩余步骤需 Android SDK/NDK 安装 + 真机（见下）
 - git 工作区干净；**改动务必按主题拆 commit**（沿用现有风格：中文说明 + 关键文件列表）。
 
-## 2026-10-16 增量（编辑器体验修复 + CI）
+## 2026-10-16 增量（编辑器体验修复 + CI + P3 存储）
 
 - [x] 实时预览移除标题折叠（basicSetup 显式化并排除 foldGutter/foldKeymap；
   显式声明 @codemirror/autocomplete、@codemirror/lint 保持行为不变，移除元包 codemirror）
 - [x] 修复表格成品上方大片空白（rehype-raw 夹带换行 × 编辑区 white-space: pre；
   .cm-md-table / .mermaid-diagram 归一化 normal）
-- [x] CI e2e 补构建步骤（详见 P4 勾选项）；全量验证基线刷新：204 单测 + 11 e2e + typecheck + build 全绿
+- [x] CI e2e 补构建步骤（详见 P4 勾选项）
+- [x] P3 存储后端真实实现（详见 P3 勾选项）；验证基线刷新：
+  **214** 单测 + 11 e2e + typecheck + build 全绿
 
 ## 本轮审查修复更新（2026-10-15）
 
@@ -82,16 +84,28 @@
 - [ ] 移动端容器：Android SDK/NDK 安装 → `tauri android init` → bootstrap.ts 移动
   应用工作区分支（dialog 插件移动端不支持文件夹选择）→ 真机 8 项清单；iOS 等 Mac。
   调研结论与可判定停止/切换条款见 `docs/mobile-container-research-2026-10-15.md` §5。
+  （2026-10-16：**暂缓**，待 Android 环境/真机条件具备再启动）
 
 ### P3（剩余）
-- [ ] PostgreSQL + 对象存储的**真实实现**（接口已就位：`backends.ts`，本批交付接缝）
+- [x] PostgreSQL + 对象存储**真实实现**（2026-10-16）：
+  `PgStateBackend`（单行 JSONB 快照，与文件实现语义一致；`SqlQueryer` 驱动抽象——
+  生产 `createPgQueryer`/node-pg，测试用 PGlite 真实 Postgres 引擎）+
+  `S3AttachmentStore`（@aws-sdk/client-s3，标准 S3 API，兼容 R2/MinIO；
+  测试对 s3rver 真实 API 验证）+ `resolveBackendsFromEnv` 装配
+  （`SYNC_DB_URL`、`SYNC_S3_*`，默认文件，两两独立可组合）；
+  后端组合经 `/v1/admin/stats` 的 `storage` 字段可见。
+  **未验证边界**：SQL/S3 语义已分别经 PGlite、s3rver 真实引擎验证，
+  但尚未对云托管服务（RDS/S3/R2）端到端联调。
 
 ### P4（工程与文档）
-- [ ] 第四轮评审落档 docs/ 正式评审文档
+- [x] 第四轮评审落档 docs/ 正式评审文档（2026-10-16 确认：即
+  `docs/code-review-2026-10-15.md`，F01–F11 修复与验证记录齐备）
 - [x] CI 覆盖确认（2026-10-16：e2e job 缺 `pnpm build`——production.spec 需 web/dist、
   同步链路需 sync-server 新 dist，全新 checkout 必失败；已补构建步骤并显式化类型检查。
   另注意 tsc 未开 noEmitOnError，过期 dist 会静默混入新源码，E2E 前全量构建不可省）
-- [ ] `docs/release-checklist.md` 逐项过一遍
+- [x] `docs/release-checklist.md` 逐项过一遍（2026-10-16：可自动化项已核验并标注——
+  build/test/fixtures 全绿、Tauri CSP 已修正、消毒管线 100 样本全绿、许可证清单
+  命令可用；签名/公证/真机等发布期人工 QA 留待发布执行）
 
 ## 常用命令
 
