@@ -64,18 +64,45 @@ const CODE_LINE = Decoration.line({ class: 'cm-md-codeline' });
 const tableHtmlCache = new Map<string, string>();
 
 class TableWidget extends WidgetType {
+  /** 源码各行长度缓存：点击换算用（source 与文档切片恒等） */
+  private readonly lineLengths: number[];
+
   constructor(
     private readonly source: string,
     private readonly render: (md: string) => Promise<string>,
   ) {
     super();
+    this.lineLengths = source.split('\n').map((l) => l.length);
   }
   override eq(other: TableWidget) {
     return other.source === this.source;
   }
-  override toDOM() {
+  override toDOM(view: EditorView) {
     const wrap = document.createElement('div');
     wrap.className = 'cm-md-table';
+    // 点击 → 表内对应源码行：CM 对块替换区域内部的默认坐标映射不可靠
+    // （未聚焦时首击不进入、命中行偏移一行），由部件自管入口保证
+    // 「点哪行进哪行」。只读文档不进入编辑态，交给 CM 的默认定位。
+    wrap.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || view.state.readOnly) return;
+      const from = view.posAtDOM(wrap, 0);
+      const rect = wrap.getBoundingClientRect();
+      const lineCount = this.lineLengths.length;
+      // 几何换算：以真实 <tr> 的纵向边界定位行（含表头），夹取到表内
+      let lineIdx = 0; // 顶部 padding 等未命中任何行时落表头
+      const rows = wrap.querySelectorAll('tr');
+      rows.forEach((tr, i) => {
+        if (e.clientY >= tr.getBoundingClientRect().top) {
+          lineIdx = Math.min(lineCount - 1, i === 0 ? 0 : i + 1); // 第 0 行是表头，源码第 1 行是分隔行
+        }
+      });
+      let anchor = from;
+      for (let i = 0; i < lineIdx; i++) anchor += this.lineLengths[i]! + 1;
+      e.preventDefault();
+      e.stopPropagation();
+      view.dispatch({ selection: { anchor }, scrollIntoView: true });
+      view.focus();
+    });
     // CR06：成品 HTML 进 DOM 前统一执行远程图片中和 + 授权占位
     //（缓存命中与首次渲染同一路径），与预览面板策略一致
     const apply = (html: string) => {
@@ -95,8 +122,9 @@ class TableWidget extends WidgetType {
     }
     return wrap;
   }
-  override ignoreEvent() {
-    return false; // 点击表格 → 光标进入 → 回退源码编辑
+  override ignoreEvent(event: Event) {
+    // mousedown 由部件自管（见 toDOM）；其余事件放行给编辑器
+    return event.type === 'mousedown';
   }
 }
 
@@ -167,12 +195,21 @@ class MermaidWidget extends WidgetType {
   override eq(other: MermaidWidget) {
     return other.source === this.source && other.theme === this.theme;
   }
-  override toDOM() {
+  override toDOM(view: EditorView) {
     const holder = document.createElement('div');
     holder.className = 'mermaid-diagram';
     holder.setAttribute('role', 'img');
     holder.setAttribute('aria-label', 'Mermaid 图表');
     holder.setAttribute('data-md-src', this.source); // R05：保留图源供主题重渲染
+    // 与 TableWidget 同因：块替换区域的默认坐标映射不可靠，点击自管——
+    // 光标进入图表源码块（围栏行），回退源码编辑
+    holder.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || view.state.readOnly) return;
+      e.preventDefault();
+      e.stopPropagation();
+      view.dispatch({ selection: { anchor: view.posAtDOM(holder, 0) }, scrollIntoView: true });
+      view.focus();
+    });
     void renderMermaid(this.source, this.theme).then(
       (svg) => {
         if (!holder.isConnected) return;
@@ -192,8 +229,8 @@ class MermaidWidget extends WidgetType {
     );
     return holder;
   }
-  override ignoreEvent() {
-    return false; // 点击 → 光标进入 → 回退源码编辑
+  override ignoreEvent(event: Event) {
+    return event.type === 'mousedown'; // mousedown 由部件自管（见 toDOM）
   }
 }
 
@@ -498,6 +535,35 @@ function parseLinkUrl(raw: string): string {
   if (s.startsWith('<') && s.endsWith('>')) s = s.slice(1, -1).trim();
   const m = s.match(/^(?:"([^"]*)"|'([^']*)'|\S+)/);
   return m ? (m[1] ?? m[2] ?? m[0]) : s;
+}
+
+/**
+ * 渲染态块的点击接管位置：pos 落在某个「当前为渲染态」的块替换范围
+ * （围栏代码、分割线；表格/mermaid 由部件自管不冒泡）内时返回应定位的
+ * 文档位置，否则返回 null（交给 CM 自然处理）。
+ *
+ * 必须接管的原因：块翻转改变布局，而 CM 的 MouseSelection 在 mouseup
+ * （即使鼠标未移动）会用 mousedown 的旧坐标重映射位置（select(lastEvent)），
+ * 落点偏移一行；文档位置则不受翻转影响，翻转前一次定位即精准。
+ */
+export function renderedBlockClickPos(state: EditorState, pos: number): number | null {
+  const BLOCK_NODES = new Set(['FencedCode', 'Table', 'HorizontalRule']);
+  let node = syntaxTree(state).resolveInner(pos, -1);
+  while (node && !BLOCK_NODES.has(node.name)) {
+    if (!node.parent || node.name === 'Document') return null;
+    node = node.parent;
+  }
+  if (!node) return null;
+  const doc = state.doc;
+  const first = doc.lineAt(node.from).number;
+  const last = doc.lineAt(Math.max(node.from, node.to - 1)).number;
+  // 已是源码态（选区与块行重叠）→ 无翻转发生，CM 映射本就精确
+  for (const r of state.selection.ranges) {
+    const a = doc.lineAt(Math.min(r.anchor, r.head)).number;
+    const b = doc.lineAt(Math.max(r.anchor, r.head)).number;
+    if (a <= last && b >= first) return null;
+  }
+  return Math.min(Math.max(pos, node.from), Math.max(node.from, node.to - 1));
 }
 
 /**

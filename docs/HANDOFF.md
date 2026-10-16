@@ -55,6 +55,12 @@
   唯一注入面）、`SYNC_S3_PREFIX` 归一化目录形态、外部后端启动失败翻译为可操作提示
   （附 cause）、全仓 `noEmitOnError`；新增服务器级集成测试
   （`server-backends.test.ts`：buildServer → HTTP 路由 → PG/S3 → 重启恢复全链路）
+- [x] 实时预览点击进入源码修复（2026-10-16 第三轮）：块替换区域（表格/mermaid）
+  的 CM 默认坐标映射不可靠——未聚焦首击不进入、命中行偏移；围栏代码点击受
+  CM MouseSelection mouseup 旧坐标重映射（`select(lastEvent)`）影响偏一行。
+  表格按 `<tr>` 几何自管 mousedown 精准落行，mermaid 点击进入块首，
+  其余渲染态块（围栏/分割线）经 `renderedBlockClickPos` 在 mousedown 一次定位
+  （阻止 MouseSelection 建立）；shift/双击保持 CM 原生行为
 
 ## 本轮审查修复更新（2026-10-15）
 

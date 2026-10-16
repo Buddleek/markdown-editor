@@ -24,7 +24,7 @@ import { isMarkdownPath, normalizePath, relativeLink, resolveRelativeLink } from
 import { renderMarkdown } from '@md/markdown-renderer';
 import { useTheme, useToast } from '@md/ui';
 import { useWorkspace } from '../state/workspace.js';
-import { createLivePreview, renderedLinkUrlAt } from '../editor/live-preview.js';
+import { createLivePreview, renderedBlockClickPos, renderedLinkUrlAt } from '../editor/live-preview.js';
 import { toggleBold, toggleItalic } from '../lib/format.js';
 import { toBlobPart } from '../lib/export.js';
 
@@ -220,6 +220,17 @@ export function EditorPane() {
                 if (event.button !== 0 || !w.activePath) return false;
                 const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
                 if (pos == null) return false;
+                // 渲染态块（围栏代码/分割线）点击接管：见 renderedBlockClickPos
+                // 的说明——块翻转 + CM mouseup 旧坐标重映射会让落点偏移一行。
+                // shift/双击等多重点击交给 CM 原生处理。
+                if (event.shiftKey || event.detail !== 1) return false;
+                const blockPos = renderedBlockClickPos(view.state, pos);
+                if (blockPos != null) {
+                  event.preventDefault();
+                  view.dispatch({ selection: { anchor: blockPos }, scrollIntoView: true });
+                  view.focus();
+                  return true;
+                }
                 const url = renderedLinkUrlAt(view.state, pos);
                 if (!url) return false;
                 event.preventDefault();
