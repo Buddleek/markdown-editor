@@ -222,7 +222,9 @@ button { font-family: inherit; }
   border-radius: 6px; color: var(--danger); font-size: 12px;
 }
 
-.cm-md-table { padding: 4px 0; overflow-x: auto; }
+/* 编辑区是 white-space: pre，而成品 HTML（rehype-raw 重解析）夹带大量换行；
+   不归一化的话每个换行都会渲染成一个空行，表格上方出现整片空白 */
+.cm-md-table { padding: 4px 0; overflow-x: auto; white-space: normal; }
 .cm-md-table table { border-collapse: collapse; margin: 0.4em 0; }
 .cm-md-table th, .cm-md-table td { border: 1px solid var(--border); padding: 5px 12px; }
 .cm-md-table th { background: var(--panel-alt); }
@@ -232,6 +234,7 @@ button { font-family: inherit; }
 .katex-display { overflow-x: auto; overflow-y: hidden; padding: 4px 0; }
 .mermaid-diagram {
   margin: 0.8em auto; padding: 8px; text-align: center; overflow-x: auto;
+  white-space: normal; /* 同 .cm-md-table：成品 SVG 输出的换行不得成为空行 */
   background: color-mix(in srgb, var(--panel-alt) 60%, transparent);
   border: 1px solid var(--border); border-radius: var(--radius);
 }
