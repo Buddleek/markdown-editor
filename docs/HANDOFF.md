@@ -41,6 +41,14 @@
   维持 Tauri 优先；剩余步骤需 Android SDK/NDK 安装 + 真机（见下）
 - git 工作区干净；**改动务必按主题拆 commit**（沿用现有风格：中文说明 + 关键文件列表）。
 
+## 2026-10-16 增量（编辑器体验修复 + CI）
+
+- [x] 实时预览移除标题折叠（basicSetup 显式化并排除 foldGutter/foldKeymap；
+  显式声明 @codemirror/autocomplete、@codemirror/lint 保持行为不变，移除元包 codemirror）
+- [x] 修复表格成品上方大片空白（rehype-raw 夹带换行 × 编辑区 white-space: pre；
+  .cm-md-table / .mermaid-diagram 归一化 normal）
+- [x] CI e2e 补构建步骤（详见 P4 勾选项）；全量验证基线刷新：204 单测 + 11 e2e + typecheck + build 全绿
+
 ## 本轮审查修复更新（2026-10-15）
 
 - 已修复本轮新增的 11 类同步与存储问题，详情见 `docs/code-review-2026-10-15.md`。
@@ -80,7 +88,9 @@
 
 ### P4（工程与文档）
 - [ ] 第四轮评审落档 docs/ 正式评审文档
-- [ ] CI 覆盖确认（test + typecheck + build + e2e 全门槛）
+- [x] CI 覆盖确认（2026-10-16：e2e job 缺 `pnpm build`——production.spec 需 web/dist、
+  同步链路需 sync-server 新 dist，全新 checkout 必失败；已补构建步骤并显式化类型检查。
+  另注意 tsc 未开 noEmitOnError，过期 dist 会静默混入新源码，E2E 前全量构建不可省）
 - [ ] `docs/release-checklist.md` 逐项过一遍
 
 ## 常用命令
