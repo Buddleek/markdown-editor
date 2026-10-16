@@ -23,6 +23,9 @@ jobs:
       - name: 安装依赖
         run: pnpm install --frozen-lockfile
 
+      - name: 类型检查
+        run: pnpm typecheck
+
       - name: 构建（含类型检查）
         run: pnpm build
 
@@ -46,6 +49,11 @@ jobs:
 
       - name: 安装依赖
         run: pnpm install --frozen-lockfile
+
+      # production.spec 以 vite preview 服务 apps/web/dist——全新 checkout 无 dist
+      # 会导致 preview 启动失败，必须先构建（同 HANDOFF「E2E 前必跑 pnpm build」）
+      - name: 构建产物
+        run: pnpm build
 
       - name: 安装 Chromium
         run: pnpm exec playwright install --with-deps chromium
