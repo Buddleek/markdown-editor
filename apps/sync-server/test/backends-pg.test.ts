@@ -51,6 +51,14 @@ describe('PgStateBackend（PGlite 真实 Postgres 引擎）', () => {
     await expect(backend.load()).resolves.toBeNull();
   });
 
+  it('非法表名在构造期拒绝（表名直接拼入 SQL，是唯一可注入面）', () => {
+    const db = undefined as unknown as SqlQueryer;
+    for (const bad of ['sync-state', 'a; DROP TABLE x', "a'b", '']) {
+      expect(() => new PgStateBackend(db, bad)).toThrow(/非法字符|仅允许/);
+    }
+    expect(() => new PgStateBackend(db, 'sync_state_2')).not.toThrow();
+  });
+
   it('save → load 往返一致（设备、服务器快照、附件索引）', async () => {
     const db = await makeDb();
     const backend = new PgStateBackend(db as unknown as SqlQueryer);

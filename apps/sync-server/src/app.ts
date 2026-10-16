@@ -45,7 +45,18 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
   await mkdir(dataDir, { recursive: true });
   const backends = await resolveBackendsFromEnv();
   const store = new SyncStore(dataDir, backends);
-  await store.load();
+  try {
+    await store.load();
+  } catch (err) {
+    // 外部后端（PG/S3）不可达时把驱动原始报错翻译成可操作的提示，
+    // 否则运维看到的是一屏连接池堆栈而不是「检查 SYNC_DB_URL」
+    if (backends.label === 'file') throw err;
+    throw new Error(
+      `存储后端（${backends.label}）初始化失败，请检查 SYNC_DB_URL / SYNC_S3_* 配置：` +
+        (err instanceof Error ? err.message : String(err)),
+      { cause: err },
+    );
+  }
 
   const app = Fastify({ logger: options.logger ?? false });
   app.log.info({ storage: backends.label }, '同步存储后端');

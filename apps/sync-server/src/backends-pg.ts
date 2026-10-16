@@ -16,8 +16,17 @@ export interface SqlQueryer {
 export class PgStateBackend implements SyncStateBackend {
   constructor(
     private readonly db: SqlQueryer,
-    private readonly table = 'sync_state',
-  ) {}
+    table = 'sync_state',
+  ) {
+    // 表名来自环境变量并直接拼入 SQL：仅放行安全标识符，拼坏 SQL 或
+    // 夹带子句都在这里拒绝（连接串之外的唯一可注入面）
+    if (!/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(table)) {
+      throw new Error(`表名含非法字符（仅允许字母/数字/下划线，≤63 字符）：${table}`);
+    }
+    this.table = table;
+  }
+
+  private readonly table: string;
 
   async ensure(): Promise<void> {
     // 表名来自配置常量而非用户输入，插值安全

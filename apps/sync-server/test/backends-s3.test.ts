@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
@@ -18,6 +18,7 @@ const S3rver = s3rverPkg as unknown as new (opts: Record<string, unknown>) => {
 const BUCKET = 'md-attachments';
 
 let s3: InstanceType<typeof S3rver> | undefined;
+let s3Port = 0;
 let dir = '';
 let store: S3AttachmentStore | undefined;
 
@@ -25,6 +26,7 @@ beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 's3rver-data-'));
   s3 = new S3rver({ port: 0, address: '127.0.0.1', silent: true, directory: dir });
   const instance = await s3.run();
+  s3Port = instance.port;
   store = await createS3AttachmentStore({
     bucket: BUCKET,
     endpoint: `http://127.0.0.1:${instance.port}`,
@@ -52,6 +54,23 @@ describe('S3AttachmentStore（s3rver 真实 S3 API）', () => {
     await store!.put(hash, bytes);
     const loaded = await store!.get(hash);
     expect(Buffer.from(loaded).equals(bytes)).toBe(true);
+  });
+
+  it('前缀归一化：无尾斜杠的配置也生成 attachments/ 目录形态的键', async () => {
+    const prefixed = await createS3AttachmentStore({
+      bucket: BUCKET,
+      endpoint: `http://127.0.0.1:${s3Port}`,
+      accessKeyId: 'S3RVER',
+      secretAccessKey: 'S3RVER',
+      prefix: 'att', // 无尾斜杠
+    });
+    const bytes = randomBytes(4);
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    await prefixed.put(hash, bytes);
+    // 对象键必须是 att/<hash>：s3rver 把内容落为 <key>._S3rver_object
+    await expect(readFile(join(dir, BUCKET, 'att', `${hash}._S3rver_object`))).resolves.toEqual(
+      bytes,
+    );
   });
 
   it('get 不存在的对象 → 拒绝', async () => {

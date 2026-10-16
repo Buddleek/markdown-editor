@@ -80,5 +80,12 @@ export async function createS3AttachmentStore(config: S3StoreConfig): Promise<S3
       ? { credentials: { accessKeyId: config.accessKeyId, secretAccessKey: config.secretAccessKey } }
       : {}),
   });
-  return new S3AttachmentStore(client, config.bucket, config.prefix);
+  // 前缀归一化为「目录」形态：用户配 attachments（无斜杠）时不得生成
+  // attachments<hash> 这种与桶内其他对象粘连的键
+  const prefix = config.prefix
+    ? config.prefix.endsWith('/')
+      ? config.prefix
+      : `${config.prefix}/`
+    : 'attachments/';
+  return new S3AttachmentStore(client, config.bucket, prefix);
 }

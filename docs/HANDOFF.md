@@ -12,8 +12,9 @@
   二进制附件 + 自动后台同步 + 冲突差异视图 + 同步后会话协调；**AI 改写端到端可用**
   （默认关闭：设置配 OpenAI 兼容服务 → 选区 → 显式授权 → diff 接受，密钥走凭据存储）；
   检索为**增量索引**（万篇规模，mtime/size 校验缓存 + 折叠全文门禁）。
-- **验证基线（全绿）**：`pnpm test` 214 个单测；`pnpm e2e` 11 个端到端（含多设备同步
-  全链路与 AI 改写链路）；`pnpm typecheck`；`pnpm build`（13 包）。
+- **验证基线（全绿）**：`pnpm test` 219 个单测；`pnpm e2e` 11 个端到端（含多设备同步
+  全链路与 AI 改写链路）；`pnpm typecheck`；`pnpm build`（13 包，tsconfig 已开
+  `noEmitOnError`——类型错误不再发射残缺 dist）。
 - **P2/P3 完成情况（2026-10-15 批次）**：
   - [x] 语法样本集 28 → **100**（`gen-syntax-fixtures.mjs` 生成 29–100 + 逐样本渲染断言
     `markdown-renderer/test/fixtures.test.ts`；样本集实测修订文档两处：GFM 脚注已随
@@ -49,7 +50,11 @@
   .cm-md-table / .mermaid-diagram 归一化 normal）
 - [x] CI e2e 补构建步骤（详见 P4 勾选项）
 - [x] P3 存储后端真实实现（详见 P3 勾选项）；验证基线刷新：
-  **214** 单测 + 11 e2e + typecheck + build 全绿
+  **219** 单测 + 11 e2e + typecheck + build 全绿
+- [x] 后端复查加固（2026-10-16 第二轮）：`SYNC_STATE_TABLE` 构造期校验（拼 SQL 的
+  唯一注入面）、`SYNC_S3_PREFIX` 归一化目录形态、外部后端启动失败翻译为可操作提示
+  （附 cause）、全仓 `noEmitOnError`；新增服务器级集成测试
+  （`server-backends.test.ts`：buildServer → HTTP 路由 → PG/S3 → 重启恢复全链路）
 
 ## 本轮审查修复更新（2026-10-15）
 
