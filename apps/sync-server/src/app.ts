@@ -5,6 +5,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import cors from '@fastify/cors';
 import type { SyncOperation } from '@md/sync-core';
 import { MAX_ATTACHMENT_BYTES, SyncStore } from './store.js';
+import { resolveBackendsFromEnv } from './backends-env.js';
 
 export interface BuildServerOptions {
   /** 数据目录（状态 JSON + 附件文件）；默认 ./data 或 SYNC_DATA_DIR */
@@ -42,10 +43,12 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
   const adminToken = options.adminToken ?? process.env.SYNC_ADMIN_TOKEN ?? '';
   const inviteCode = options.inviteCode ?? process.env.SYNC_INVITE_CODE ?? '';
   await mkdir(dataDir, { recursive: true });
-  const store = new SyncStore(dataDir);
+  const backends = await resolveBackendsFromEnv();
+  const store = new SyncStore(dataDir, backends);
   await store.load();
 
   const app = Fastify({ logger: options.logger ?? false });
+  app.log.info({ storage: backends.label }, '同步存储后端');
   // 供测试与运维内省触达存储层（GC 宽限期调整、状态检查）
   app.decorate('store', store);
 
@@ -278,6 +281,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
     const activeDevices = store.devices.filter((d) => d.revokedAt === null).length;
     const attachmentBytes = [...store.attachments.values()].reduce((sum, a) => sum + a.size, 0);
     return {
+      storage: backends.label,
       devices: { total: store.devices.length, active: activeDevices },
       documents: { live: snapshot.contents.length, tombstones: snapshot.tombstones.length },
       changeLog: { entries: snapshot.log.length },

@@ -84,6 +84,7 @@ export class SyncStore {
 
   async load(): Promise<void> {
     await this.blobs.ensure?.();
+    await this.stateBackend.ensure?.();
     const state = await this.stateBackend.load();
     if (!state) return;
     this.devices = state.devices ?? [];

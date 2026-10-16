@@ -19,6 +19,8 @@ export interface PersistedStateJson {
 }
 
 export interface SyncStateBackend {
+  /** 幂等的准备步骤（建表/迁移）；SyncStore.load() 前调用。 */
+  ensure?(): Promise<void>;
   /** 无状态文件时返回 null；文件损坏时实现方隔离留档并以 null 返回。 */
   load(): Promise<PersistedStateJson | null>;
   /** 单次调用原子（实现方保证：临时文件 + 原子替换 / 事务）。串行化由 SyncStore 负责。 */
@@ -40,6 +42,10 @@ export class FileStateBackend implements SyncStateBackend {
 
   constructor(private readonly dataDir: string) {
     this.stateFile = join(dataDir, 'sync-state.json');
+  }
+
+  async ensure(): Promise<void> {
+    await mkdir(this.dataDir, { recursive: true });
   }
 
   async load(): Promise<PersistedStateJson | null> {
