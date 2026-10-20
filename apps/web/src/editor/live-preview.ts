@@ -83,8 +83,9 @@ class TableWidget extends WidgetType {
     // 点击 → 表内对应源码行：CM 对块替换区域内部的默认坐标映射不可靠
     // （未聚焦时首击不进入、命中行偏移一行），由部件自管入口保证
     // 「点哪行进哪行」。只读文档不进入编辑态，交给 CM 的默认定位。
+    // Shift/多重点击不接管：保留 CM 原生的选区扩展语义。
     wrap.addEventListener('mousedown', (e) => {
-      if (e.button !== 0 || view.state.readOnly) return;
+      if (e.button !== 0 || e.shiftKey || e.detail !== 1 || view.state.readOnly) return;
       const from = view.posAtDOM(wrap, 0);
       const rect = wrap.getBoundingClientRect();
       const lineCount = this.lineLengths.length;
@@ -202,9 +203,9 @@ class MermaidWidget extends WidgetType {
     holder.setAttribute('aria-label', 'Mermaid 图表');
     holder.setAttribute('data-md-src', this.source); // R05：保留图源供主题重渲染
     // 与 TableWidget 同因：块替换区域的默认坐标映射不可靠，点击自管——
-    // 光标进入图表源码块（围栏行），回退源码编辑
+    // 光标进入图表源码块（围栏行），回退源码编辑。Shift/多重点击不接管。
     holder.addEventListener('mousedown', (e) => {
-      if (e.button !== 0 || view.state.readOnly) return;
+      if (e.button !== 0 || e.shiftKey || e.detail !== 1 || view.state.readOnly) return;
       e.preventDefault();
       e.stopPropagation();
       view.dispatch({ selection: { anchor: view.posAtDOM(holder, 0) }, scrollIntoView: true });

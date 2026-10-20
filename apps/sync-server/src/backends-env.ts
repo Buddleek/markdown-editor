@@ -16,6 +16,8 @@ export interface ResolvedBackends {
   blobs?: AttachmentBlobStore;
   /** 供健康检查/日志展示的存储组合标识（如 "file"、"postgresql+s3"） */
   label: string;
+  /** 释放外部资源（如 PG 连接池）；服务关闭时调用 */
+  dispose?(): Promise<void>;
 }
 
 export interface SyncServerEnv {
@@ -35,11 +37,13 @@ export async function resolveBackendsFromEnv(
   const parts: string[] = [];
   let state: SyncStateBackend | undefined;
   let blobs: AttachmentBlobStore | undefined;
+  const disposals: Array<() => Promise<void>> = [];
 
   if (env.SYNC_DB_URL) {
     const { createPgQueryer, PgStateBackend } = await import('./backends-pg.js');
     const db: SqlQueryer & { end(): Promise<void> } = await createPgQueryer(env.SYNC_DB_URL);
     state = new PgStateBackend(db, env.SYNC_STATE_TABLE || 'sync_state');
+    disposals.push(() => db.end());
     parts.push('postgresql');
   }
   if (env.SYNC_S3_BUCKET) {
@@ -55,5 +59,12 @@ export async function resolveBackendsFromEnv(
     blobs = s3;
     parts.push('s3');
   }
-  return { state, blobs, label: parts.length > 0 ? parts.join('+') : 'file' };
+  return {
+    state,
+    blobs,
+    label: parts.length > 0 ? parts.join('+') : 'file',
+    ...(disposals.length > 0
+      ? { dispose: async () => Promise.all(disposals.map((d) => d())).then(() => undefined) }
+      : {}),
+  };
 }

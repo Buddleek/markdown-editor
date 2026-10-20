@@ -37,6 +37,10 @@ export class HashMismatchError extends Error {
   }
 }
 
+/** 上传会话过期时间：init 后迟迟不上传/不 complete 的会话按时回收，
+ *  防止已鉴权客户端反复 init 累积暂存缓冲（单个可达 256 MiB）。 */
+const STAGED_TTL_MS = 60 * 60 * 1000;
+
 export class UnknownUploadTokenError extends Error {
   constructor() {
     super('上传会话不存在或已过期');
@@ -62,7 +66,7 @@ export class SyncStore {
   /** 附件 GC 宽限期：提交后未立即被文档引用（上传→推送之间有窗口），
    *  宽限期内的孤儿不清理。默认 24 小时；测试可注入更小值。 */
   gcGraceMs = 24 * 60 * 60 * 1000;
-  private staged = new Map<string, { declaredHash: string; declaredSize: number; buf: Buffer }>();
+  private staged = new Map<string, { declaredHash: string; declaredSize: number; buf: Buffer; createdAt: number }>();
   private readonly stateBackend: SyncStateBackend;
   readonly blobs: AttachmentBlobStore;
 
@@ -142,7 +146,13 @@ export class SyncStore {
   // ---------- 附件（SYNC-04：init → 上传 → complete 哈希校验后提交） ----------
 
   beginAttachment(uploadToken: string, hash: string, size: number): void {
-    this.staged.set(uploadToken, { declaredHash: hash, declaredSize: size, buf: Buffer.alloc(0) });
+    // 顺手清扫过期会话：init 后 1 小时内未完成的上传视为放弃，
+    // 其暂存缓冲（可达声明上限）不能无限占用内存
+    const now = Date.now();
+    for (const [token, entry] of this.staged) {
+      if (now - entry.createdAt > STAGED_TTL_MS) this.staged.delete(token);
+    }
+    this.staged.set(uploadToken, { declaredHash: hash, declaredSize: size, buf: Buffer.alloc(0), createdAt: now });
   }
 
   stageChunk(uploadToken: string, chunk: Buffer): number {

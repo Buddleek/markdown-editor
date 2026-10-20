@@ -66,6 +66,16 @@
   兜底，已用例化）；安全补缺——`normalizePath` 拦截 Windows 盘符前缀（`C:/`，
   原生端 join 会替换基础目录）、ZIP 解压总体积上限（默认 512 MiB，fflate filter
   解压前拒绝）+ 5 例用例；`CHANGELOG.md` 起草（Unreleased 累积能力 + 已知边界）
+- [x] 全项目 bug 排查（2026-10-16 第四轮，人工逐域审计）。修复 4 项：注册限流
+  Map 无清扫（公网 IP 无界增长）；附件上传会话无过期（init 后放弃的暂存缓冲
+  可达 256 MiB/个，现按 1h TTL 在 init 时清扫）；渲染态表格/图表的 mousedown
+  接管未放行 Shift/多重点击（选区扩展失效，已与集中处理器口径对齐）；
+  PG 连接池未随服务关闭（backends 增加 dispose，经 Fastify onClose 释放）。
+  已审确认无问题：sync 引擎重放/冲突/游标语义、sync-adapter 互斥、credentials
+  水合、export/sw.js/use-auto-sync、workspace 冲刷与协调。
+  已知取舍（非 bug，如实记录）：渲染态改名目标被占用时该变更持续阻断后续拉取
+  （用户处理占用后自动恢复，错误提示已上报）；光标移动触发 workspace 全树
+  re-render（组件量小暂无感知，量大后可收敛订阅）。
 
 ## 本轮审查修复更新（2026-10-15）
 

@@ -60,6 +60,10 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
 
   const app = Fastify({ logger: options.logger ?? false });
   app.log.info({ storage: backends.label }, '同步存储后端');
+  // 优雅停机时释放外部资源（PG 连接池等）
+  app.addHook('onClose', async () => {
+    await backends.dispose?.();
+  });
   // 供测试与运维内省触达存储层（GC 宽限期调整、状态检查）
   app.decorate('store', store);
 
@@ -110,6 +114,12 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
 
   app.post('/v1/devices/register', async (request, reply) => {
     const now = Date.now();
+    // 过期窗口顺手清扫：公网部署下来源 IP 无界，Map 只保留活跃窗口内的条目
+    if (registerHits.size > 0) {
+      for (const [ip, hit] of registerHits) {
+        if (now - hit.windowStart >= registerWindowMs) registerHits.delete(ip);
+      }
+    }
     const key = request.ip ?? 'unknown';
     const hit = registerHits.get(key);
     if (!hit || now - hit.windowStart >= registerWindowMs) {
