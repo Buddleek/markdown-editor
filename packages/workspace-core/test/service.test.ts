@@ -394,3 +394,54 @@ describe('第四轮：renamePath 大小写改名的边界（内存存储可同�
     expect((await ws.readDocument('Readme.md')).text).toBe('重要内容');
   });
 });
+
+describe('恶意压缩包与符号链接语义（发布清单 7.4）', () => {
+  it('嵌套穿越与盘符路径整体拒绝，工作区零写入', async () => {
+    const { ws, storage } = await makeWs();
+    await ws.createDocument('keep.md', '保留');
+    const before = storage.files.size;
+    await expect(
+      importWorkspacePackage(ws, zipSync({ 'notes/../../evil.md': strToU8('x') })),
+    ).rejects.toThrow();
+    // 盘符绝对路径：原生端 join 遇盘符会替换基础目录，必须在此拦截
+    await expect(
+      importWorkspacePackage(ws, zipSync({ 'C:/evil.md': strToU8('y') })),
+    ).rejects.toThrow();
+    expect(storage.files.size).toBe(before);
+  });
+
+  it('NUL 字节路径拒绝', async () => {
+    const { ws } = await makeWs();
+    const zip = zipSync({ ['evil\0.md']: strToU8('x') });
+    await expect(importWorkspacePackage(ws, zip)).rejects.toThrow();
+  });
+
+  it('符号链接语义结构性不成立：条目只产生普通文件字节', async () => {
+    const { ws } = await makeWs();
+    // fflate 解包只产生「名字 → 字节」的内存映射，从不物化文件系统符号链接；
+    // 本地写路径只写普通文件——经典 symlink zip escape 在本管线结构性不成立，
+    // 内容形如链接目标的条目就是普通文件。
+    const zip = zipSync({ 'link.md': strToU8('../../secret') });
+    const result = await importWorkspacePackage(ws, zip);
+    expect(result.imported).toEqual(['link.md']);
+    expect((await ws.readDocument('link.md')).text).toBe('../../secret');
+  });
+
+  it('MIME 不被信任：伪装成图片的脚本文本按不透明字节原样存储', async () => {
+    const { ws, storage } = await makeWs();
+    const zip = zipSync({ 'x.png': strToU8('<script>alert(1)</script>') });
+    const result = await importWorkspacePackage(ws, zip);
+    expect(result.imported).toEqual(['x.png']);
+    const stored = storage.files.get('x.png');
+    expect(new TextDecoder().decode(stored?.bytes)).toBe('<script>alert(1)</script>');
+  });
+
+  it('解压总体积超限整体拒绝（高压缩比包无法打爆内存），零写入', async () => {
+    const { ws, storage } = await makeWs();
+    const zip = zipSync({ 'big.bin': new Uint8Array(10_000).fill(65) });
+    await expect(
+      importWorkspacePackage(ws, zip, { maxTotalBytes: 1000 }),
+    ).rejects.toThrow(/超过上限/);
+    expect(storage.files.has('big.bin')).toBe(false);
+  });
+});

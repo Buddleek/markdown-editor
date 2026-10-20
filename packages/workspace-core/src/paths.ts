@@ -18,6 +18,9 @@ export function normalizePath(input: string): string {
     if (seg === '' || seg === '.') continue;
     if (seg === '..') throw new InvalidPathError(input);
     if (seg.includes('\0')) throw new InvalidPathError(input);
+    // Windows 盘符前缀（"C:/"、"C:name"）：原生端 PathBuf::join 遇盘符绝对
+    // 路径会替换基础目录，等于越界写入——压缩包导入等不可信来源必须在此拦截
+    if (/^[a-zA-Z]:/.test(seg)) throw new InvalidPathError(input);
     out.push(seg);
   }
   return out.join('/');
