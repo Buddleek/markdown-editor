@@ -63,8 +63,7 @@ export class S3AttachmentStore implements AttachmentBlobStore {
   }
 
   async delete(hash: string): Promise<void> {
-    // S3 删除不存在的键本就成功，无需吞错；网络错误照常上抛（GC 记录已删、
-    // 字节仍在的下轮会再试，失败方向安全）
+    // S3 删除不存在的键本就成功；网络错误上抛，由 GC 恢复索引留待重试。
     await this.client.send(
       new DeleteObjectCommand({ Bucket: this.bucket, Key: this.prefix + hash }),
     );

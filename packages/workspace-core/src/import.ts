@@ -28,10 +28,19 @@ export async function importWorkspacePackage(
   const maxTotalBytes = options.maxTotalBytes ?? MAX_IMPORT_UNCOMPRESSED_BYTES;
   let totalUncompressed = 0;
   let overLimit = false;
+  const paths = new Set<string>();
   // filter 在解压前逐条回调：超限条目直接跳过解压，恶意高压缩比包
   // 无法借 unzipSync 的全量内存分配打爆标签页；总量超限则整体拒绝
   const entries = unzipSync(zipBytes, {
     filter: (file) => {
+      // unzipSync 的结果是按原始名称索引的对象，同名 ZIP 记录会被后者吞掉；
+      // 在解压过滤阶段检查所有记录，避免重复条目在服务层验证前已经丢失。
+      const normalized = normalizePath(file.name);
+      if (!file.name.endsWith('/') && normalized && normalized.split('/')[0]!.toLowerCase() !== '.md-editor') {
+        const key = normalized.toLowerCase();
+        if (paths.has(key)) throw new Error(`重复的导入路径：${normalized}`);
+        paths.add(key);
+      }
       totalUncompressed += file.originalSize;
       if (totalUncompressed > maxTotalBytes) {
         overLimit = true;
@@ -51,7 +60,7 @@ export async function importWorkspacePackage(
     // CR08：先归一化再判私有路径——原始首段过滤会被 `./.md-editor/...`
     // 之类的等价表示绕过。穿越/绝对/盘符路径在此抛 InvalidPathError（整体拒绝）
     const normalized = normalizePath(path);
-    if (normalized === '' || normalized.split('/')[0] === '.md-editor') {
+    if (normalized === '' || normalized.split('/')[0]!.toLowerCase() === '.md-editor') {
       skipped.push(normalized); // 记录归一化后的目标位置（即被拦截的写入点）
       continue;
     }

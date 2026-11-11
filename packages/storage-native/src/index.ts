@@ -13,14 +13,16 @@ import {
   type WorkspaceBootstrap,
 } from '@md/storage-contracts';
 
+const WRITE_TEMP_PREFIX = '.md-editor-write-';
+
 /**
  * Tauri 桌面适配（Windows/macOS/Linux）。
  *
  * 约束与已知事项（对应计划书 5.1/9.3，详见 ADR-0002）：
  * - 用户通过系统目录选择器显式授权工作区根目录；能力配置（capabilities）
  *   将 fs 权限限定在 $HOME/**，Rust 侧校验路径归属；
- * - 写入策略当前为 truncate-write。同目录临时文件 + 原子替换需按目标
- *   文件系统逐平台验证（Windows rename 语义不同），属 M2 故障注入范围；
+ * - 正文先写入同目录唯一临时文件，再 rename 替换；写入/替换失败保留旧文件。
+ *   POSIX mode 随文件保留；Windows ACL 和断电持久性仍需目标平台验收；
  * - watch 使用 notify 递归监听，事件仅作为“重新检查”信号。
  */
 export class TauriStorage implements StorageProvider {
@@ -57,6 +59,8 @@ export class TauriStorage implements StorageProvider {
   private async walk(dir: string, out: StatInfo[], budget: { left: number }): Promise<void> {
     const entries = await fs.readDir(this.abs(dir));
     for (const entry of entries) {
+      // 保存中的中间状态及崩溃残留不得出现在文档树、导出或同步中。
+      if (entry.name.startsWith(WRITE_TEMP_PREFIX)) continue;
       if (budget.left <= 0) {
         this.lastListTruncated = true;
         return;
@@ -125,23 +129,30 @@ export class TauriStorage implements StorageProvider {
     opts?: { expectedMtimeMs?: number },
   ): Promise<{ mtimeMs: number; size: number }> {
     const target = this.abs(path);
-    const dir = target.slice(0, target.lastIndexOf('/'));
-    if (dir && !(await fs.exists(dir))) {
-      await fs.mkdir(dir, { recursive: true });
-    }
-    // 乐观并发（契约 WriteOptions）：外部修改检测，防止覆盖其他程序的改动
-    if (opts?.expectedMtimeMs !== undefined) {
-      try {
-        const existing = await fs.stat(target);
-        if (existing.mtime?.getTime?.() !== opts.expectedMtimeMs) throw new ExternalChangeError(path);
-      } catch (err) {
-        if (err instanceof ExternalChangeError) throw err;
-        // 文件不存在：视为可写
+    return withStorageLock(`native-write:${target}`, async () => {
+      const dir = target.slice(0, target.lastIndexOf('/'));
+      if (dir && !(await fs.exists(dir))) await fs.mkdir(dir, { recursive: true });
+      const existing = (await fs.exists(target)) ? await fs.stat(target) : undefined;
+      if (opts?.expectedMtimeMs !== undefined && existing?.mtime?.getTime?.() !== opts.expectedMtimeMs) {
+        throw new ExternalChangeError(path);
       }
-    }
-    await fs.writeFile(target, bytes);
-    const meta = await fs.stat(target);
-    return { mtimeMs: meta.mtime?.getTime?.() ?? Date.now(), size: bytes.byteLength };
+      const temporary = `${dir}/${WRITE_TEMP_PREFIX}${crypto.randomUUID()}.tmp`;
+      try {
+        await fs.writeFile(temporary, bytes, { createNew: true, mode: existing?.mode ?? undefined });
+        // 写临时文件可能很慢；替换前再核对一次，避免覆盖这段时间里的外部编辑。
+        if (opts?.expectedMtimeMs !== undefined) {
+          if (!(await fs.exists(target))) throw new ExternalChangeError(path);
+          const current = await fs.stat(target);
+          if (current.mtime?.getTime?.() !== opts.expectedMtimeMs) throw new ExternalChangeError(path);
+        }
+        await fs.rename(temporary, target);
+        const meta = await fs.stat(target);
+        return { mtimeMs: meta.mtime?.getTime?.() ?? Date.now(), size: bytes.byteLength };
+      } finally {
+        // 清理故障不能遮盖原始错误；残留也由 walk/watch 的临时名过滤隔离。
+        try { if (await fs.exists(temporary)) await fs.remove(temporary); } catch { /* best effort */ }
+      }
+    });
   }
 
   async rename(from: string, to: string): Promise<void> {
@@ -161,8 +172,9 @@ export class TauriStorage implements StorageProvider {
     const stop = fs.watch(
       this.root,
       (event) => {
-        const payload = event.paths?.[0]?.replace(/\\/g, '/').slice(this.root.length + 1);
-        if (!payload) return;
+        const payloads = (event.paths ?? []).map((path) => path.replace(/\\/g, '/').slice(this.root.length + 1))
+          .filter((path) => path && !path.split('/').some((segment) => segment.startsWith(WRITE_TEMP_PREFIX)));
+        if (!payloads.length) return;
         // notify 的事件类型是 'any' | {create|modify|remove|access} 判别联合；
         // 只作为“重新检查”信号使用，粗分三类即可（计划书 5.2）
         const kind = event.type;
@@ -172,7 +184,7 @@ export class TauriStorage implements StorageProvider {
             : typeof kind === 'object' && 'remove' in kind
               ? 'removed'
               : 'modified';
-        onEvent([{ type, path: payload }]);
+        onEvent(payloads.map((path) => ({ type, path })));
       },
       { recursive: true },
     );
@@ -214,26 +226,25 @@ export class TauriMetadata implements MetadataStore {
     const metaDir = `${this.root}/.md-editor`;
     if (!(await fs.exists(metaDir))) await fs.mkdir(metaDir, { recursive: true });
     const idFile = `${metaDir}/workspace-id`;
-    try {
+    if (await fs.exists(idFile)) {
       const id = new TextDecoder().decode(await fs.readFile(idFile)).trim();
       if (id) return id;
-    } catch {
-      // 不存在：首次打开该目录
+      throw new Error('工作区身份文件为空，无法安全创建新身份');
     }
     const id = crypto.randomUUID();
-    await fs.writeFile(idFile, new TextEncoder().encode(id));
+    await fs.writeFile(idFile, new TextEncoder().encode(id), { createNew: true });
     return id;
   }
 
   private async readValues(): Promise<Record<string, unknown>> {
     await this.ensure();
-    if (!(await fs.exists(this.file))) return {};
+    if (!(await fs.exists(this.file))) return Object.create(null) as Record<string, unknown>;
     const raw = await fs.readFile(this.file);
     const parsed: unknown = JSON.parse(new TextDecoder().decode(raw));
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new Error('工作区元数据格式损坏');
     }
-    return parsed as Record<string, unknown>;
+    return Object.assign(Object.create(null), parsed) as Record<string, unknown>;
   }
 
   private async writeValues(values: Record<string, unknown>): Promise<void> {
@@ -288,7 +299,7 @@ function encodeMetaValue(value: unknown): unknown {
   }
   if (Array.isArray(value)) return value.map(encodeMetaValue);
   if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
+    const out: Record<string, unknown> = Object.create(null);
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = encodeMetaValue(v);
     return out;
   }
@@ -309,7 +320,7 @@ function reviveMetaValue(value: unknown): unknown {
       for (const k of keys) bytes[Number(k)] = Number(record[k]);
       return bytes;
     }
-    const out: Record<string, unknown> = {};
+    const out: Record<string, unknown> = Object.create(null);
     for (const [k, v] of Object.entries(record)) out[k] = reviveMetaValue(v);
     return out;
   }

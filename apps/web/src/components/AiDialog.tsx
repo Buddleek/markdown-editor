@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { Button, Modal, useToast } from '@md/ui';
-import { DefaultFreshnessChecker, HttpAIProvider, hashSelection, type AITaskKind, type AIRewriteRequest, type AIRewriteResult } from '@md/ai-adapter';
+import { HttpAIProvider, hashSelection, type AITaskKind, type AIRewriteRequest, type AIRewriteResult } from '@md/ai-adapter';
 import { diffLines } from '../lib/diff.js';
 import { getAiApiKey, loadAiSettings } from '../lib/settings.js';
 import { useWorkspace } from '../state/workspace.js';
+import { validateRewriteTarget, type CapturedRequest } from '../lib/ai-result-guard.js';
 
 /**
  * AI 改写对话框（v1.x，计划书第 7 章安全边界的应用侧落地）：
@@ -37,12 +38,6 @@ function paragraphAround(docText: string, from: number, to: number, side: 'befor
   return para.length > 400 ? para.slice(0, 400) : para;
 }
 
-interface CapturedRequest {
-  req: AIRewriteRequest;
-  range: { from: number; to: number };
-  original: string;
-}
-
 export function AiDialog({ onClose }: { onClose: () => void }) {
   const w = useWorkspace();
   const toast = useToast();
@@ -57,6 +52,11 @@ export function AiDialog({ onClose }: { onClose: () => void }) {
   const capturedRef = useRef<CapturedRequest | null>(null);
   const settings = loadAiSettings();
 
+  useEffect(() => () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+  }, []);
+
   // 打开前置检查：只读文档不支持改写（dispatch 会绕过只读拦截，必须在入口挡住）
   useEffect(() => {
     if (w.activeDoc && !w.activeDoc.encodingOk) {
@@ -68,6 +68,7 @@ export function AiDialog({ onClose }: { onClose: () => void }) {
 
   if (!view || !w.activeDoc || !w.activePath) return null;
   const activeDoc = w.activeDoc; // 闭包内使用（TS 对属性收窄不跨函数边界）
+  const path = w.activePath;
   const doc = view.state.doc;
   const selection = view.state.selection.main;
   const original = doc.sliceString(selection.from, selection.to);
@@ -75,6 +76,11 @@ export function AiDialog({ onClose }: { onClose: () => void }) {
   const scopeText = `发送范围：选区 ${original.length} 字 + 任务指令${withContext ? ' + 前后各一段参考上下文' : ''}（绝不发送整篇文档）\n目标服务：${settings.endpoint.trim()}\n模型：${settings.model.trim()}`;
 
   const send = async () => {
+    if (abortRef.current) return;
+    if (w.editorViewRef.current !== view || !w.isSessionOpen(path, activeDoc.session) || view.state.readOnly) {
+      setError('当前文档已变化，请关闭后重新选择文本。');
+      return;
+    }
     const contextBefore = withContext && selection.from > 0 ? paragraphAround(doc.toString(), selection.from, selection.to, 'before') : undefined;
     const contextAfter = withContext && selection.to < doc.length ? paragraphAround(doc.toString(), selection.from, selection.to, 'after') : undefined;
     const req: AIRewriteRequest = {
@@ -86,8 +92,9 @@ export function AiDialog({ onClose }: { onClose: () => void }) {
       baseRevision: activeDoc.session.version,
       selectionHash: hashSelection(original),
     };
-    capturedRef.current = { req, range: { from: selection.from, to: selection.to }, original };
+    capturedRef.current = { req, range: { from: selection.from, to: selection.to }, original, path, session: activeDoc.session, view };
     setError(null);
+    setResult(null);
     setPhase('running');
     const controller = new AbortController();
     abortRef.current = controller;
@@ -98,9 +105,15 @@ export function AiDialog({ onClose }: { onClose: () => void }) {
         model: settings.model.trim(),
       });
       const res = await provider.rewrite(req, controller.signal);
+      if (abortRef.current !== controller) return;
+      if (controller.signal.aborted) {
+        setPhase('form');
+        return;
+      }
       setResult(res);
       setPhase('result');
     } catch (err) {
+      if (abortRef.current !== controller) return;
       if (controller.signal.aborted) {
         setPhase('form');
         return;
@@ -108,34 +121,32 @@ export function AiDialog({ onClose }: { onClose: () => void }) {
       setError(err instanceof Error ? err.message : String(err));
       setPhase('form');
     } finally {
-      abortRef.current = null;
+      if (abortRef.current === controller) abortRef.current = null;
     }
   };
 
   const accept = () => {
     const captured = capturedRef.current;
     if (!captured || !result) return;
-    // freshness 门禁（计划书 7 章）：版本或选区内容已变化 → 不得直接写入
-    const currentSelection = view.state.selection.main;
-    const freshness = new DefaultFreshnessChecker().validate(
-      captured.req,
-      activeDoc.session.version,
-      hashSelection(view.state.doc.sliceString(currentSelection.from, currentSelection.to)),
-    );
+    const currentView = w.editorViewRef.current;
+    const currentSession = w.getSession(path);
+    const freshness = validateRewriteTarget(captured, currentView && currentSession ? { path, session: currentSession, view: currentView } : null);
     if (!freshness.ok) {
       setError(
-        freshness.reason === 'revision-moved'
+        freshness.reason === 'target-changed' || freshness.reason === 'read-only'
+          ? '文档会话已变化，结果已过期：请复制结果手动合并，或关闭后重试。'
+          : freshness.reason === 'revision-moved'
           ? '文档在 AI 运行期间发生了编辑，结果已过期：请复制结果手动合并，或关闭后重试。'
           : '选区内容已变化，结果已过期：请复制结果手动合并，或重新选择文本后重试。',
       );
       return;
     }
     // 单事务提交：一次 dispatch = 一步撤销；编辑经 updateListener 驱动保存链路
-    view.dispatch({
+    currentView!.dispatch({
       changes: { from: captured.range.from, to: captured.range.to, insert: result.replacement },
       selection: { anchor: captured.range.from + result.replacement.length },
     });
-    view.focus();
+    currentView!.focus();
     onClose();
   };
 
@@ -154,6 +165,7 @@ export function AiDialog({ onClose }: { onClose: () => void }) {
   // 运行中经 Esc/遮罩关闭：先中止在途请求，避免悬挂的 AbortController
   const handleClose = () => {
     abortRef.current?.abort();
+    abortRef.current = null;
     onClose();
   };
 

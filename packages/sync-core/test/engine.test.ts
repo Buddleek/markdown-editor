@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { InMemorySyncServer, WorkspaceSyncEngine, parseAttachmentRef, sha256HexOf, type SyncFileSource } from '../src/index.js';
+import { InMemorySyncServer, WorkspaceSyncEngine, parseAttachmentRef, sha256HexOf, type SyncEngineState, type SyncFileSource } from '../src/index.js';
 
 // ---------- 内存文件源 ----------
 
@@ -7,6 +7,10 @@ function memSource(initial: Record<string, string> = {}): SyncFileSource & { fil
   const files = new Map<string, Uint8Array>();
   const meta = new Map<string, unknown>();
   const enc = (s: string) => new TextEncoder().encode(s);
+  const unchanged = (path: string, expected: Uint8Array | null) => {
+    const current = files.get(path);
+    return expected === null ? !current : Boolean(current && current.length === expected.length && current.every((byte, i) => byte === expected[i]));
+  };
   for (const [p, text] of Object.entries(initial)) files.set(p, enc(text));
   return {
     files,
@@ -16,6 +20,22 @@ function memSource(initial: Record<string, string> = {}): SyncFileSource & { fil
     },
     async writeFile(path, bytes) {
       files.set(path, bytes);
+    },
+    async writeFileIfUnchanged(path, bytes, expected) {
+      if (!unchanged(path, expected)) return false;
+      files.set(path, bytes);
+      return true;
+    },
+    async removeFileIfUnchanged(path, expected) {
+      if (!unchanged(path, expected)) return false;
+      files.delete(path);
+      return true;
+    },
+    async moveFileIfUnchanged(from, to, expected) {
+      if (!unchanged(from, expected) || files.has(to)) return false;
+      files.set(to, expected);
+      files.delete(from);
+      return true;
     },
     async removeFile(path) {
       files.delete(path);
@@ -62,6 +82,117 @@ function makeAttachmentTransports(server: InMemorySyncServer) {
 describe('同步恢复与日志重放回归', () => {
   const enc = new TextEncoder();
   const dec = new TextDecoder();
+
+  it.each(['__proto__', 'constructor', 'toString'])('原型同名文件 %s 可正常双向同步并保存基线', async (path) => {
+    const server = new InMemorySyncServer();
+    const sourceA = memSource({ [path]: '第一稿' });
+    const sourceB = memSource();
+    const engineA = new WorkspaceSyncEngine(sourceA, serverTransport(server, 'a'), 'a');
+    const engineB = new WorkspaceSyncEngine(sourceB, serverTransport(server, 'b'), 'b');
+    expect((await engineA.syncNow()).errors).toEqual([]);
+    expect((await engineB.syncNow()).errors).toEqual([]);
+    expect(dec.decode(sourceB.files.get(path))).toBe('第一稿');
+    sourceB.files.set(path, enc.encode('第二稿'));
+    expect((await engineB.syncNow()).pushed).toBe(1);
+    expect((await engineA.syncNow()).errors).toEqual([]);
+    expect(dec.decode(sourceA.files.get(path))).toBe('第二稿');
+    expect((await engineA.syncNow()).pushed).toBe(0);
+  });
+
+  it('远端删除期间新增的本地编辑不能被删除，游标保留供重试', async () => {
+    const server = new InMemorySyncServer();
+    const source = memSource({ 'a.md': '初稿' });
+    const engine = new WorkspaceSyncEngine(source, serverTransport(server, 'a'), 'a');
+    await engine.syncNow();
+    const cursor = (source.meta.get('sync') as SyncEngineState).cursor;
+    server.applyOperation({ operationId: 'remote-delete', documentId: 'a.md', baseRevision: 1,
+      type: 'delete', payload: {}, clientTime: 0 }, { deviceId: 'b' });
+    const remove = source.removeFileIfUnchanged!;
+    source.removeFileIfUnchanged = async (path, expected) => {
+      source.files.set(path, enc.encode('删除检查后的新编辑'));
+      return remove(path, expected);
+    };
+    const report = await engine.syncNow();
+    expect(report.deleted).toBe(0);
+    expect(report.errors).toHaveLength(1);
+    expect(dec.decode(source.files.get('a.md'))).toBe('删除检查后的新编辑');
+    expect((source.meta.get('sync') as SyncEngineState).cursor).toBe(cursor);
+  });
+
+  it.each(['rename', 'snapshot'] as const)('%s 路径迁移不能覆盖检查后新建的目标文件', async (mode) => {
+    const server = new InMemorySyncServer();
+    const source = memSource({ 'a.md': '初稿' });
+    const engine = new WorkspaceSyncEngine(source, serverTransport(server, 'a'), 'a');
+    await engine.syncNow();
+    const cursor = (source.meta.get('sync') as SyncEngineState).cursor;
+    server.applyOperation({ operationId: 'remote-move', documentId: 'a.md', baseRevision: 1,
+      type: 'rename', payload: { toPath: 'b.md' }, clientTime: 0 }, { deviceId: 'b' });
+    if (mode === 'snapshot') server.compactLog({ keepEntries: 1 });
+    const move = source.moveFileIfUnchanged!;
+    source.moveFileIfUnchanged = async (from, to, expected) => {
+      source.files.set(to, enc.encode('刚新建的另一份正文'));
+      return move(from, to, expected);
+    };
+    const report = await engine.syncNow();
+    expect(report.errors).toHaveLength(1);
+    expect(dec.decode(source.files.get('a.md'))).toBe('初稿');
+    expect(dec.decode(source.files.get('b.md'))).toBe('刚新建的另一份正文');
+    expect((source.meta.get('sync') as SyncEngineState).cursor).toBe(cursor);
+    expect((source.meta.get('sync') as SyncEngineState).files['b.md']).toBeUndefined();
+    source.moveFileIfUnchanged = move;
+    source.files.delete('b.md');
+    expect((await engine.syncNow()).errors).toEqual([]);
+    expect(source.files.has('a.md')).toBe(false);
+    expect(dec.decode(source.files.get('b.md'))).toBe('初稿');
+  });
+
+  it('远端改名检查后的编辑保留在原路径，重试时完整迁移', async () => {
+    const server = new InMemorySyncServer();
+    const source = memSource({ 'a.md': '初稿' });
+    const engine = new WorkspaceSyncEngine(source, serverTransport(server, 'a'), 'a');
+    await engine.syncNow();
+    server.applyOperation({ operationId: 'remote-move', documentId: 'a.md', baseRevision: 1,
+      type: 'rename', payload: { toPath: 'b.md' }, clientTime: 0 }, { deviceId: 'b' });
+    const move = source.moveFileIfUnchanged!;
+    source.moveFileIfUnchanged = async (from, to, expected) => {
+      source.files.set(from, enc.encode('改名检查后的新编辑'));
+      return move(from, to, expected);
+    };
+    expect((await engine.syncNow()).errors).toHaveLength(1);
+    expect(source.files.has('b.md')).toBe(false);
+    expect(dec.decode(source.files.get('a.md'))).toBe('改名检查后的新编辑');
+    source.moveFileIfUnchanged = move;
+    await engine.syncNow();
+    await engine.syncNow();
+    expect(source.files.has('a.md')).toBe(false);
+    expect(dec.decode(source.files.get('b.md'))).toBe('改名检查后的新编辑');
+    expect(server.content('a.md')).toBe('改名检查后的新编辑');
+  });
+
+  it('冲突副本写入时遇到新文件会重新选名，不覆盖原文件', async () => {
+    const server = new InMemorySyncServer();
+    const source = memSource({ 'a.md': '初稿' });
+    const engine = new WorkspaceSyncEngine(source, serverTransport(server, 'a'), 'a');
+    await engine.syncNow();
+    server.applyOperation({ operationId: 'remote-edit', documentId: 'a.md', baseRevision: 1,
+      type: 'upsert', payload: { content: '远端正文' }, clientTime: 0 }, { deviceId: 'b' });
+    source.files.set('a.md', enc.encode('本地正文'));
+    const write = source.writeFileIfUnchanged!;
+    let occupied: string | undefined;
+    source.writeFileIfUnchanged = async (path, bytes, expected) => {
+      if (expected === null && !occupied) {
+        occupied = path;
+        source.files.set(path, enc.encode('用户刚建的文件'));
+      }
+      return write(path, bytes, expected);
+    };
+    const report = await engine.syncNow();
+    expect(report.errors).toEqual([]);
+    expect(report.conflicts).toHaveLength(1);
+    expect(report.conflicts[0].conflictPath).not.toBe(occupied);
+    expect(dec.decode(source.files.get(occupied!))).toBe('用户刚建的文件');
+    expect(dec.decode(source.files.get(report.conflicts[0].conflictPath))).toBe('远端正文');
+  });
 
   it('超过一万条日志时冲突副本仍取到当前最新版本', async () => {
     const server = new InMemorySyncServer();
@@ -404,6 +535,178 @@ describe('WorkspaceSyncEngine（计划书 6.3 最小闭环）', () => {
     expect(sourceB.files.has('old.md')).toBe(false);
     expect(sourceB.files.has('new.md')).toBe(false);
     expect(sourceB.files.has('final.md')).toBe(false);
+  });
+
+  it.each([false, true])('改名后重建旧路径，两篇文档独立同步（迁移旧状态：%s）', async (legacyState) => {
+    const server = new InMemorySyncServer();
+    const sourceA = memSource({ 'a.md': '原文' });
+    const sourceB = memSource();
+    const engineA = new WorkspaceSyncEngine(sourceA, serverTransport(server, SELF), SELF);
+    const engineB = new WorkspaceSyncEngine(sourceB, serverTransport(server, OTHER), OTHER);
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+    const read = (source: typeof sourceA, path: string) => dec.decode(source.files.get(path));
+
+    await engineA.syncNow();
+    await engineB.syncNow();
+    sourceA.files.delete('a.md');
+    sourceA.files.set('b.md', enc.encode('原文'));
+    expect((await engineA.syncNow()).renamed).toBe(1);
+
+    sourceA.files.set('a.md', enc.encode('新文档'));
+    if (legacyState) {
+      const state = (await sourceA.readMeta<SyncEngineState>('sync'))!;
+      state.files['a.md'] = { hash: state.files['b.md'].hash, revision: 2, localPending: true };
+    }
+    expect(await engineA.syncNow()).toMatchObject({ pushed: 1, conflicts: [], errors: [] });
+    expect(await engineB.syncNow()).toMatchObject({ conflicts: [], errors: [] });
+    expect(read(sourceB, 'a.md')).toBe('新文档');
+    expect(read(sourceB, 'b.md')).toBe('原文');
+
+    sourceB.files.set('a.md', enc.encode('新文档的编辑'));
+    sourceB.files.set('b.md', enc.encode('原文的编辑'));
+    expect(await engineB.syncNow()).toMatchObject({ pushed: 2, conflicts: [], errors: [] });
+    expect(await engineA.syncNow()).toMatchObject({ conflicts: [], errors: [] });
+    expect(read(sourceA, 'a.md')).toBe('新文档的编辑');
+    expect(read(sourceA, 'b.md')).toBe('原文的编辑');
+
+    server.compactLog({ keepEntries: 1 });
+    const fresh = memSource();
+    const freshReport = await new WorkspaceSyncEngine(fresh, serverTransport(server, 'fresh'), 'fresh').syncNow();
+    expect(freshReport).toMatchObject({ conflicts: [], errors: [] });
+    expect([...fresh.files.keys()].sort()).toEqual(['a.md', 'b.md']);
+    expect(read(fresh, 'a.md')).toBe('新文档的编辑');
+    expect(read(fresh, 'b.md')).toBe('原文的编辑');
+  });
+
+  it('离线设备重放压缩日志，旧身份的墓碑不会阻塞或删除重建文件', async () => {
+    const server = new InMemorySyncServer();
+    const sourceA = memSource({ 'a.md': '原文' });
+    const sourceB = memSource();
+    const engineA = new WorkspaceSyncEngine(sourceA, serverTransport(server, SELF), SELF);
+    const engineB = new WorkspaceSyncEngine(sourceB, serverTransport(server, OTHER), OTHER);
+    const enc = new TextEncoder();
+
+    await engineA.syncNow();
+    await engineB.syncNow();
+    sourceA.files.set('b.md', sourceA.files.get('a.md')!);
+    sourceA.files.delete('a.md');
+    await engineA.syncNow();
+    sourceA.files.set('a.md', enc.encode('重建文件'));
+    await engineA.syncNow();
+    sourceA.files.delete('b.md');
+    await engineA.syncNow();
+    server.compactLog({ keepEntries: 1 });
+
+    expect(await engineB.syncNow()).toMatchObject({ conflicts: [], errors: [] });
+    expect([...sourceB.files.entries()]).toEqual([['a.md', enc.encode('重建文件')]]);
+    expect(await engineB.syncNow()).toMatchObject({ pushed: 0, deleted: 0, conflicts: [], errors: [] });
+  });
+
+  it('旧服务端把重建路径判为冲突时，不会重用已改名文档的版本', async () => {
+    const server = new InMemorySyncServer();
+    server.applyOperation({ operationId: 'create', documentId: 'a.md', baseRevision: 0,
+      type: 'upsert', payload: { content: '原文' }, clientTime: 0 });
+    server.applyOperation({ operationId: 'rename', documentId: 'a.md', baseRevision: 1,
+      type: 'rename', payload: { toPath: 'b.md' }, clientTime: 0 });
+    const source = memSource({ 'a.md': '重建文件' });
+    const transport = serverTransport(server, SELF);
+    const engine = new WorkspaceSyncEngine(source, {
+      ...transport,
+      applyOperation: (op) => {
+        // 模拟旧服务端忽略 payload.path，只按 documentId 核对基线。
+        if (op.type === 'upsert' && op.documentId === 'a.md' && server.path('a.md') === 'b.md') {
+          if (op.baseRevision === 0) return Promise.resolve({
+            operationId: op.operationId, status: 'conflict', serverRevision: server.revision('a.md'),
+          });
+          return transport.applyOperation({ ...op, payload: { content: op.payload.content, path: 'b.md' } });
+        }
+        return transport.applyOperation(op);
+      },
+    }, SELF);
+
+    const dec = new TextDecoder();
+    for (let i = 0; i < 2; i++) {
+      const report = await engine.syncNow();
+      expect(report.pushed).toBe(0);
+      expect(report.errors).toEqual([expect.stringContaining('b.md')]);
+      expect(dec.decode(source.files.get('a.md'))).toBe('重建文件');
+      expect(dec.decode(source.files.get('b.md'))).toBe('原文');
+    }
+    expect(server.content('a.md')).toBe('原文');
+  });
+
+  it('带有旧路径文件的新设备，首次同步可上传本地文件并拉取已改名的远端原文', async () => {
+    const server = new InMemorySyncServer();
+    server.applyOperation({ operationId: 'create', documentId: 'a.md', baseRevision: 0,
+      type: 'upsert', payload: { content: '原文' }, clientTime: 0 });
+    server.applyOperation({ operationId: 'rename', documentId: 'a.md', baseRevision: 1,
+      type: 'rename', payload: { toPath: 'b.md' }, clientTime: 0 });
+    const source = memSource({ 'a.md': '重建文件' });
+    const engine = new WorkspaceSyncEngine(source, serverTransport(server, SELF), SELF);
+    const dec = new TextDecoder();
+
+    expect(await engine.syncNow()).toMatchObject({ pushed: 1, pulled: 1, errors: [], conflicts: [] });
+    expect(dec.decode(source.files.get('a.md'))).toBe('重建文件');
+    expect(dec.decode(source.files.get('b.md'))).toBe('原文');
+    expect(await engine.syncNow()).toMatchObject({ pushed: 0, pulled: 0, errors: [] });
+  });
+
+  it('待同步的本地编辑跟随远端改名，两边正文都保留', async () => {
+    const server = new InMemorySyncServer();
+    const sourceA = memSource({ 'a.md': '共同原文' });
+    const sourceB = memSource();
+    const engineA = new WorkspaceSyncEngine(sourceA, serverTransport(server, SELF), SELF);
+    const engineB = new WorkspaceSyncEngine(sourceB, serverTransport(server, OTHER), OTHER);
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+
+    await engineA.syncNow();
+    await engineB.syncNow();
+    sourceA.files.set('b.md', sourceA.files.get('a.md')!);
+    sourceA.files.delete('a.md');
+    await engineA.syncNow();
+    sourceA.files.set('b.md', enc.encode('远端新稿'));
+    await engineA.syncNow();
+    sourceB.files.set('a.md', enc.encode('本地新稿'));
+
+    const report = await engineB.syncNow();
+    expect(report.renamed).toBe(1);
+    expect(report.conflicts).toHaveLength(1);
+    expect(sourceB.files.has('a.md')).toBe(false);
+    expect(dec.decode(sourceB.files.get('b.md'))).toBe('本地新稿');
+    expect(dec.decode(sourceB.files.get(report.conflicts[0].conflictPath))).toBe('远端新稿');
+    expect(server.content('a.md')).toBe('远端新稿');
+    expect(await engineB.syncNow()).toMatchObject({ pushed: 1, errors: [] });
+    expect(server.content('a.md')).toBe('本地新稿');
+  });
+
+  it('远端改名目标已有本地文件时，反复同步也不会串改正文', async () => {
+    const server = new InMemorySyncServer();
+    const sourceA = memSource({ 'a.md': '共同原文' });
+    const sourceB = memSource();
+    const engineA = new WorkspaceSyncEngine(sourceA, serverTransport(server, SELF), SELF);
+    const engineB = new WorkspaceSyncEngine(sourceB, serverTransport(server, OTHER), OTHER);
+    const enc = new TextEncoder();
+
+    await engineA.syncNow();
+    await engineB.syncNow();
+    sourceA.files.set('b.md', sourceA.files.get('a.md')!);
+    sourceA.files.delete('a.md');
+    await engineA.syncNow();
+    const localOriginalEdit = enc.encode('旧文件的本地新稿');
+    const localNewFile = enc.encode('本地独立文档');
+    sourceB.files.set('a.md', localOriginalEdit);
+    sourceB.files.set('b.md', localNewFile);
+
+    for (let i = 0; i < 2; i++) {
+      const report = await engineB.syncNow();
+      expect(report).toMatchObject({ pushed: 0, renamed: 0, conflicts: [] });
+      expect(report.errors).toContainEqual(expect.stringContaining('目标路径已被占用'));
+      expect(sourceB.files.get('a.md')).toEqual(localOriginalEdit);
+      expect(sourceB.files.get('b.md')).toEqual(localNewFile);
+      expect(server.content('a.md')).toBe('共同原文');
+    }
   });
 
   it('拉取 rename 目标被占用：不覆盖本地文件，提示冲突', async () => {

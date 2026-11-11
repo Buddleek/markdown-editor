@@ -41,6 +41,10 @@ pnpm --filter @md/sync-server dev   # 默认 http://127.0.0.1:8787
 `registerDevice / applyOperation / listChanges / uploadAttachment / revokeDevice`。
 断网重试队列与冲突 UI 的接线属 M4 客户端引擎（SYNC-02/03 的 UI 部分）。
 
+处理已改名文档和重用旧路径时，请一起升级同步服务和各设备的编辑器。升级后的客户端在 `upsert` 中发送 `payload.path`，并使用服务端返回的 `documentId` 继续同步。服务端保留现有文档身份与存储快照，旧客户端仍可同步从未改名的文档。已改名文档缺少当前路径的正文更新会被拒绝，防止旧客户端用错误基线覆盖正文。
+
+升级会修复后续同步。若正文已经在升级前被覆盖，请检查本地历史、云端变更记录或工作区备份以恢复原文。
+
 ## 已知边界（如实声明）
 
 - 默认文件后端适合个人自部署；并发与规模场景配置 `SYNC_DB_URL` + `SYNC_S3_*`。

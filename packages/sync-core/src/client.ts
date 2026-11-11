@@ -104,7 +104,13 @@ export class SyncHttpClient {
     if (init.deduplicated && init.attachmentId) {
       return { attachmentId: init.attachmentId, size: bytes.byteLength };
     }
-    await this.request('PUT', `/v1/attachments/${encodeURIComponent(init.uploadToken)}`, undefined, { raw: bytes });
+    // 服务端每次 HTTP 请求默认最多接收 1 MiB；大附件按顺序追加，complete 时统一校验。
+    const chunkSize = 1024 * 1024;
+    for (let offset = 0; offset < bytes.byteLength; offset += chunkSize) {
+      await this.request('PUT', `/v1/attachments/${encodeURIComponent(init.uploadToken)}`, undefined, {
+        raw: bytes.subarray(offset, offset + chunkSize),
+      });
+    }
     return this.request<{ attachmentId: string; size: number }>('POST', '/v1/attachments/complete', {
       uploadToken: init.uploadToken,
     });

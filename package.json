@@ -5,7 +5,7 @@
   "description": "全平台 Markdown 编辑器 —— 本地优先、跨端可续写、可选接入 AI（脚手架 + Web MVP 基础实现）",
   "packageManager": "pnpm@11.21.0",
   "engines": {
-    "node": ">=20"
+    "node": ">=22.13"
   },
   "scripts": {
     "dev": "pnpm --filter @md/web dev",

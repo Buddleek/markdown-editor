@@ -1,11 +1,13 @@
 import {
   ExternalChangeError,
+  withStorageLock,
   type MetadataStore,
   type StatInfo,
   type StorageProvider,
   type WriteResult,
 } from '@md/storage-contracts';
 import { extForMediaType, sha256Hex } from './hash.js';
+import { parser as markdownParser } from '@lezer/markdown';
 import {
   InvalidPathError,
   WORKSPACE_META_FILE,
@@ -73,27 +75,68 @@ const AUTO_REVISION_MIN_INTERVAL_MS = 2 * 60 * 1000;
 const MAX_TRASH_ENTRIES = 50;
 
 const revKey = (path: string) => `rev:${path}`;
+const fileLockKey = (path: string) => `workspace-file:${path.toLowerCase()}`;
+const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((byte, i) => byte === b[i]);
+
+function withFileLocks<T>(paths: string[], work: () => Promise<T>): Promise<T> {
+  const keys = [...new Set(paths.map(fileLockKey))].sort();
+  const lock = (i: number): Promise<T> => i === keys.length ? work() : withStorageLock(keys[i]!, () => lock(i + 1));
+  return lock(0);
+}
+
+function reservePath(occupied: Set<string>, path: string): void {
+  const segments = path.split('/');
+  for (let i = 1; i <= segments.length; i++) occupied.add(segments.slice(0, i).join('/'));
+}
+
+function assertImportPath(path: string): void {
+  if (!path || path.split('/')[0]!.toLowerCase() === '.md-editor') throw new InvalidPathError(path);
+  // 与本地目录/原生适配器的忽略集合保持一致；清单不读取这些目录的内容，
+  // 因而不能可靠分配不会覆盖原文件的名称。按大小写无关口径跨平台拒绝。
+  const ignored = path.split('/').find((part) =>
+    ['.git', 'node_modules', '.md-editor-cache'].includes(part.toLowerCase()) || part.toLowerCase().startsWith('.md-editor-write-'));
+  if (ignored) throw new Error(`不能导入存储忽略的目录“${ignored}”：${path}`);
+}
+
+function assertNoFileParent(path: string, files: Set<string>): void {
+  const segments = path.toLowerCase().split('/');
+  for (let i = 1; i < segments.length; i++) {
+    if (files.has(segments.slice(0, i).join('/'))) throw new Error(`父路径已被文件占用：${path}`);
+  }
+}
 
 /** Markdown 相对链接（含图片）的保守改写：仅当链接解析后命中改名映射时替换。
  *  CR09：只对路径部分应用映射，?query 与 #fragment 按原样保留。 */
 function rewriteMappedLinks(text: string, docPath: string, mapping: Map<string, string>): string {
   const newDocPath = mapping.get(docPath) ?? docPath;
-  return text.replace(/(\]\()([^)\s]+)(\))/g, (match, open: string, url: string, close: string) => {
-    if (/^[a-z][a-z0-9+.-]*:/i.test(url) || url.startsWith('#')) return match;
+  const replacements: Array<{ from: number; to: number; text: string }> = [];
+  markdownParser.parse(text).iterate({ enter(node) {
+    if (node.name !== 'URL' || !['Link', 'Image', 'LinkReference'].includes(node.node.parent?.name ?? '')) return;
+    const raw = text.slice(node.from, node.to);
+    const angled = raw.startsWith('<') && raw.endsWith('>');
+    // Markdown destinations can escape punctuation; the parser supplies exact source ranges.
+    const url = (angled ? raw.slice(1, -1) : raw).replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\]^_`{|}~\\])/g, '$1');
+    if (/^[a-z][a-z0-9+.-]*:/i.test(url) || url.startsWith('#')) return;
     const suffixMatch = /[?#]/.exec(url);
     const pathPart = suffixMatch ? url.slice(0, suffixMatch.index) : url;
     const suffix = suffixMatch ? url.slice(suffixMatch.index) : '';
-    if (pathPart === '') return match; // 纯锚点/纯查询不属于文件路径
+    if (pathPart === '') return; // 纯锚点/纯查询不属于文件路径
     try {
       const abs = resolveRelativeLink(docPath, pathPart);
-      if (!abs || !mapping.has(abs)) return match;
+      if (!abs || !mapping.has(abs)) return;
       const newAbs = mapping.get(abs)!;
       // 从文档的新位置出发生成相对引用；空格按链接语义转义，后缀原样带回
-      return `${open}${relativeLink(newDocPath, newAbs).replace(/ /g, '%20')}${suffix}${close}`;
+      const destination = relativeLink(newDocPath, newAbs).split('/').map((segment) =>
+        encodeURIComponent(segment).replace(/'/g, '%27')).join('/') + suffix;
+      replacements.push({ from: node.from, to: node.to, text: angled ? `<${destination}>` : destination });
     } catch {
-      return match;
+      // Invalid or external paths stay untouched.
     }
-  });
+  } });
+  for (const replacement of replacements.reverse()) {
+    text = text.slice(0, replacement.from) + replacement.text + text.slice(replacement.to);
+  }
+  return text;
 }
 
 /**
@@ -236,18 +279,78 @@ export class WorkspaceService {
     text: string,
     opts: { newline: NewlineKind; bom: boolean; expectedMtimeMs?: number },
   ): Promise<WriteResult> {
+    const normalized = normalizePath(path);
     const bytes = encodeText(text, { newline: opts.newline, bom: opts.bom });
-    return this.storage.write(normalizePath(path), bytes, {
+    return withStorageLock(fileLockKey(normalized), () => this.storage.write(normalized, bytes, {
       expectedMtimeMs: opts.expectedMtimeMs,
+    }));
+  }
+
+  /** 拉取前再次核对同步读取的原字节，与编辑器保存共用文件锁。 */
+  async writeFileIfUnchanged(path: string, bytes: Uint8Array, expected: Uint8Array | null, beforeCommit?: () => void): Promise<boolean> {
+    const normalized = normalizePath(path);
+    return withStorageLock(fileLockKey(normalized), async () => {
+      if (expected === null) {
+        if (await this.exists(normalized)) return false;
+        beforeCommit?.();
+        await this.storage.write(normalized, bytes);
+        return true;
+      }
+      try {
+        const current = this.storage.readWithStat
+          ? await this.storage.readWithStat(normalized)
+          : await this.readWithStatFallback(normalized);
+        if (!sameBytes(current.bytes, expected)) return false;
+        beforeCommit?.();
+        await this.storage.write(normalized, bytes, { expectedMtimeMs: current.mtimeMs });
+        return true;
+      } catch (err) {
+        if (err instanceof ExternalChangeError || !(await this.exists(normalized))) return false;
+        throw err;
+      }
+    });
+  }
+
+  /** 同步删除/移动只作用于已读取的版本，并与编辑器保存串行执行。 */
+  async removeFileIfUnchanged(path: string, expected: Uint8Array, beforeCommit?: () => void): Promise<boolean> {
+    const normalized = normalizePath(path);
+    return withFileLocks([normalized], async () => {
+      try {
+        if (!sameBytes(await this.storage.read(normalized), expected)) return false;
+        beforeCommit?.();
+        await this.storage.remove(normalized);
+        return true;
+      } catch (err) {
+        if (err instanceof ExternalChangeError || !(await this.exists(normalized))) return false;
+        throw err;
+      }
+    });
+  }
+
+  async moveFileIfUnchanged(from: string, to: string, expected: Uint8Array, beforeCommit?: () => void): Promise<boolean> {
+    const src = normalizePath(from);
+    const dst = normalizePath(to);
+    return withFileLocks([src, dst], async () => {
+      try {
+        if (!sameBytes(await this.storage.read(src), expected)) return false;
+        if (src === dst) return true;
+        if (await this.exists(dst)) return false;
+        beforeCommit?.();
+        await this.storage.rename(src, dst);
+        return true;
+      } catch (err) {
+        if (err instanceof ExternalChangeError || !(await this.exists(src))) return false;
+        throw err;
+      }
     });
   }
 
   async createDocument(path: string, text = ''): Promise<FileInfo> {
     const normalized = normalizePath(path);
-    if (await this.exists(normalized)) {
-      throw new Error(`已存在同名文件或目录：${normalized}`);
-    }
-    const result = await this.writeDocument(normalized, text, { newline: 'lf', bom: false });
+    const result = await withStorageLock(fileLockKey(normalized), async () => {
+      if (await this.exists(normalized)) throw new Error(`已存在同名文件或目录：${normalized}`);
+      return this.storage.write(normalized, encodeText(text, { newline: 'lf', bom: false }));
+    });
     return { path: normalized, size: result.size, mtimeMs: result.mtimeMs, isMarkdown: isMarkdownPath(normalized) };
   }
 
@@ -266,7 +369,7 @@ export class WorkspaceService {
     const caseOnly = src.toLowerCase() === dst.toLowerCase();
     if (!caseOnly && (await this.exists(dst))) throw new Error(`目标已存在：${dst}`);
 
-    const all = await this.listAllFiles();
+    const all = (await this.listAllStats()).filter((entry) => entry.kind === 'file');
     if (caseOnly && all.some((f) => f.path === dst || f.path.startsWith(`${dst}/`))) {
       throw new Error(`目标已存在：${dst}`);
     }
@@ -334,7 +437,7 @@ export class WorkspaceService {
     };
     await this.updateMetadata<TrashEntry[]>('trash', (trash = []) =>
       [entry, ...trash].slice(0, MAX_TRASH_ENTRIES));
-    await this.storage.remove(normalized);
+    if (!(await this.removeFileIfUnchanged(normalized, bytes))) throw new ExternalChangeError(normalized);
     await this.rewriteRecents((p) => (p === normalized ? '' : p));
     return entry;
   }
@@ -348,9 +451,10 @@ export class WorkspaceService {
     const trash = [...(await this.listTrash())];
     const entry = trash.find((t) => t.id === id);
     if (!entry) throw new Error('回收站中找不到该条目');
-    const existing = (await this.listAllFiles()).map((f) => f.path);
+    const existing = new Set<string>();
+    for (const stat of await this.listAllStats()) reservePath(existing, stat.path);
     const target = uniquePath(existing, entry.path);
-    await this.storage.write(target, entry.bytes);
+    if (!(await this.writeFileIfUnchanged(target, entry.bytes, null))) throw new ExternalChangeError(target);
     await this.updateMetadata<TrashEntry[]>('trash', (latest = []) => latest.filter((t) => t.id !== id));
     return target;
   }
@@ -395,12 +499,18 @@ export class WorkspaceService {
     const revs = await this.listRevisions(path);
     const target = revs.find((r) => r.id === revisionId);
     if (!target) throw new Error('找不到该历史快照');
-    const current = await this.readDocument(path);
+    const normalized = normalizePath(path);
+    const snapshot = this.storage.readWithStat
+      ? await this.storage.readWithStat(normalized)
+      : await this.readWithStatFallback(normalized);
+    const current = decodeText(snapshot.bytes);
+    if (!current.encodingOk) throw new Error('当前文件不是有效的 UTF-8，无法安全备份并恢复历史');
     await this.addRevision(path, current.text, 'pre-restore');
-    await this.writeDocument(path, target.text, {
+    const bytes = encodeText(target.text, {
       newline: current.newline,
       bom: current.hadBom,
     });
+    if (!(await this.writeFileIfUnchanged(normalized, bytes, snapshot.bytes))) throw new ExternalChangeError(normalized);
   }
 
   // ---------- 附件 ----------
@@ -460,14 +570,23 @@ export class WorkspaceService {
       path: f.name.split(/[\\/]/).pop() ?? '未命名',
       bytes: f.bytes,
     }));
-    const existing = new Set((await this.listAllFiles()).map((f) => f.path));
-    const written: string[] = [];
-    for (const entry of entries) {
-      const desired = targetDir ? joinPath(targetDir, entry.path) : entry.path;
+    const stats = await this.listAllStats();
+    const existing = new Set<string>();
+    for (const stat of stats) reservePath(existing, stat.path);
+    const occupiedFiles = new Set(stats.filter((s) => s.kind === 'file').map((s) => s.path.toLowerCase()));
+    const planned = entries.map((entry) => {
+      const desired = normalizePath(targetDir ? joinPath(targetDir, entry.path) : entry.path);
+      assertImportPath(desired);
+      assertNoFileParent(desired, occupiedFiles);
       const target = uniquePath(existing, desired);
-      existing.add(target);
-      await this.storage.write(target, entry.bytes);
-      written.push(target);
+      reservePath(existing, target);
+      occupiedFiles.add(target.toLowerCase());
+      return { ...entry, target };
+    });
+    const written: string[] = [];
+    for (const entry of planned) {
+      if (!(await this.writeFileIfUnchanged(entry.target, entry.bytes, null))) throw new ExternalChangeError(entry.target);
+      written.push(entry.target);
     }
     return written;
   }
@@ -480,17 +599,27 @@ export class WorkspaceService {
    * 非法路径（穿越/绝对路径）抛出 InvalidPathError。
    */
   async importEntries(entries: Array<{ path: string; bytes: Uint8Array }>): Promise<string[]> {
-    const existing = new Set((await this.listAllFiles()).map((f) => f.path));
+    const stats = await this.listAllStats();
+    const existing = new Set<string>();
+    for (const stat of stats) reservePath(existing, stat.path);
+    const occupiedFiles = new Set(stats.filter((s) => s.kind === 'file').map((s) => s.path.toLowerCase()));
+    const sources = new Set<string>();
+    for (const entry of entries) {
+      const source = normalizePath(entry.path);
+      assertImportPath(source);
+      if (sources.has(source.toLowerCase())) throw new Error(`重复的导入路径：${source}`);
+      sources.add(source.toLowerCase());
+    }
+    for (const source of sources) assertNoFileParent(source, sources);
     const mapping = new Map<string, string>();
     for (const entry of entries) {
       const source = normalizePath(entry.path);
       // 底层防线（CR08）：即使调用方过滤遗漏，也绝不写入应用私有目录
-      if (source === '' || source.split('/')[0] === '.md-editor') {
-        throw new InvalidPathError(entry.path);
-      }
+      assertNoFileParent(source, occupiedFiles);
       const target = uniquePath(existing, source);
       mapping.set(source, target);
-      existing.add(target);
+      reservePath(existing, target);
+      occupiedFiles.add(target.toLowerCase());
     }
     const written: string[] = [];
     for (const entry of entries) {
@@ -507,7 +636,7 @@ export class WorkspaceService {
           }
         }
       }
-      await this.storage.write(target, bytes);
+      if (!(await this.writeFileIfUnchanged(target, bytes, null))) throw new ExternalChangeError(target);
       written.push(target);
     }
     return written;

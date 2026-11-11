@@ -1,11 +1,20 @@
 // @vitest-environment node
 import 'fake-indexeddb/auto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { unzipSync, zipSync } from 'fflate';
 import { createBrowserWorkspace } from '../src/index.js';
 import { WorkspaceService } from '@md/workspace-core';
 
 describe('IndexedDB 存储适配（WEB-01 基础行为）', () => {
+  it('持有旧版本的保存不能重建已删除文档', async () => {
+    const { storage } = await createBrowserWorkspace();
+    const first = await storage.write('deleted.md', new Uint8Array([1]));
+    await storage.remove('deleted.md');
+    await expect(storage.write('deleted.md', new Uint8Array([2]), { expectedMtimeMs: first.mtimeMs }))
+      .rejects.toThrow('外部修改');
+    await expect(storage.read('deleted.md')).rejects.toThrow('文件不存在');
+  });
+
   it('写入 → 读取 → 重命名 → 删除', async () => {
     const { storage } = await createBrowserWorkspace();
     const bytes = new TextEncoder().encode('# 浏览器工作区');
@@ -29,14 +38,19 @@ describe('IndexedDB 存储适配（WEB-01 基础行为）', () => {
     expect(await metadata.get('recent')).toBeUndefined();
   });
 
-  it('外部修改检测：expectedMtimeMs 不匹配抛错', async () => {
+  it('同一毫秒内写入的新版本不能被旧会话覆盖', async () => {
     const { storage } = await createBrowserWorkspace();
-    const first = await storage.write('a.md', new TextEncoder().encode('v1'));
-    await storage.write('a.md', new TextEncoder().encode('外部'), {});
-    // 以一个必然不同的旧 mtime 触发冲突
-    await expect(
-      storage.write('a.md', new TextEncoder().encode('本地'), { expectedMtimeMs: first.mtimeMs - 1000 }),
-    ).rejects.toThrow('外部修改');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+    try {
+      const first = await storage.write('a.md', new TextEncoder().encode('v1'));
+      await storage.write('a.md', new TextEncoder().encode('外部'));
+      await expect(
+        storage.write('a.md', new TextEncoder().encode('本地'), { expectedMtimeMs: first.mtimeMs }),
+      ).rejects.toThrow('外部修改');
+      expect(new TextDecoder().decode(await storage.read('a.md'))).toBe('外部');
+    } finally {
+      clock.mockRestore();
+    }
   });
 });
 

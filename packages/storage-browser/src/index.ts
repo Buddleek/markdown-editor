@@ -114,13 +114,14 @@ export class IndexedDbStorage implements StorageProvider {
     opts?: { expectedMtimeMs?: number },
   ): Promise<{ mtimeMs: number; size: number }> {
     const db = await this.db();
-    const mtimeMs = Date.now();
     // 校验与写入同一事务：分事务时两个标签页可双双通过 mtime 校验互相覆盖
     const tx = db.transaction('files', 'readwrite');
     const prev = await tx.store.get(path);
-    if (prev && opts?.expectedMtimeMs !== undefined && prev.mtimeMs !== opts.expectedMtimeMs) {
+    if (opts?.expectedMtimeMs !== undefined && (!prev || prev.mtimeMs !== opts.expectedMtimeMs)) {
       throw new ExternalChangeError(path);
     }
+    // 即使两次写入发生在同一毫秒，后续乐观并发校验也能区分版本。
+    const mtimeMs = Math.max(Date.now(), (prev?.mtimeMs ?? -1) + 1);
     await tx.store.put({ path, bytes, mtimeMs, size: bytes.byteLength });
     await tx.done;
     return { mtimeMs, size: bytes.byteLength };

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Button, Modal, useToast } from '@md/ui';
-import { basename } from '@md/workspace-core';
+import { basename, decodeText } from '@md/workspace-core';
 import { diffLines } from '../lib/diff.js';
 import { useWorkspace } from '../state/workspace.js';
 
@@ -22,6 +22,7 @@ export function ConflictDialog(props: { conflicts: ConflictItem[]; onClose: () =
   const [cloudText, setCloudText] = useState<string | null>(null);
   const [localMissing, setLocalMissing] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [snapshot, setSnapshot] = useState<{ conflictPath: string; local: Uint8Array | null; cloud: Uint8Array } | null>(null);
 
   // 对话框打开期间新到的冲突（自动同步产生新副本）按 conflictPath 合并进列表，
   // 否则旧条目被 resolve 删除后新副本永远进不来（且 remove 会因 NotFound 卡死条目）
@@ -39,19 +40,24 @@ export function ConflictDialog(props: { conflicts: ConflictItem[]; onClose: () =
     setLocalText(null);
     setCloudText(null);
     setLocalMissing(false);
+    setSnapshot(null);
     if (!selected) return;
     void (async () => {
+      let local: Uint8Array | null = null;
       try {
-        const local = await w.ws.readDocument(selected.path);
+        local = await w.ws.storage.read(selected.path);
         if (!alive) return;
-        setLocalText(local.text);
+        const decoded = decodeText(local);
+        setLocalText(decoded.encodingOk ? decoded.text : `二进制文件（${local.byteLength} 字节）`);
       } catch {
         if (alive) setLocalMissing(true);
       }
       try {
-        const cloud = await w.ws.readDocument(selected.conflictPath);
+        const cloud = await w.ws.storage.read(selected.conflictPath);
         if (!alive) return;
-        setCloudText(cloud.text);
+        const decoded = decodeText(cloud);
+        setCloudText(decoded.encodingOk ? decoded.text : `二进制文件（${cloud.byteLength} 字节）`);
+        setSnapshot({ conflictPath: selected.conflictPath, local, cloud });
       } catch {
         if (alive) setCloudText(null);
       }
@@ -63,23 +69,22 @@ export function ConflictDialog(props: { conflicts: ConflictItem[]; onClose: () =
 
   /** 处理一个冲突：保留本地（删副本）或采用云端（副本写回主路径后删副本）。 */
   const resolve = async (mode: 'keep-local' | 'take-cloud') => {
-    if (!selected || busy) return;
+    if (!selected || busy || snapshot?.conflictPath !== selected.conflictPath) return;
     setBusy(true);
     try {
       if (mode === 'take-cloud' && cloudText !== null) {
-        const copy = await w.ws.readDocument(selected.conflictPath);
-        // 主路径沿用云端文本；换行/BOM 取副本的解码结果（二者同源）
-        await w.ws.writeDocument(selected.path, copy.text, { newline: copy.newline, bom: copy.hadBom });
-        // 打开的会话若非 clean（用户在同步后又输入/保存失败），仅刷新 mtime 的
-        // 协调会让自动保存把刚选的云端版本悄悄覆盖回去——必须强制重载会话
-        //（未保存稿先存快照，快照失败则保留副本让用户稍后处理）
+        // 保留原始字节（包括附件/BOM/换行），且只覆盖用户比较过的本地版本。
+        const written = await w.ws.writeFileIfUnchanged(selected.path, snapshot.cloud, snapshot.local);
+        if (!written) throw new Error('本地文件已变化，双方文件均已保留，请关闭后重新比较');
+        // 显式采用云端时重载会话；未保存稿先存快照，失败则保留副本供稍后处理。
         const reloaded = await w.loadDiskVersion(selected.path);
         if (!reloaded) {
           toast.show('云端版本已写入磁盘，但编辑器重载失败：副本已保留，请处理该文档后重试', { kind: 'error', durationMs: 10000 });
           return;
         }
       }
-      await w.ws.storage.remove(selected.conflictPath);
+      const removed = await w.ws.removeFileIfUnchanged(selected.conflictPath, snapshot.cloud);
+      if (!removed) throw new Error('云端副本已变化，已保留新副本，请关闭后重新比较');
       await w.reconcileOpenDocs();
       await w.refreshFiles();
       const next = remaining.filter((c) => c !== selected);
@@ -108,11 +113,12 @@ export function ConflictDialog(props: { conflicts: ConflictItem[]; onClose: () =
         <div className="conflict-list" role="listbox" aria-label="冲突文档列表">
           {remaining.map((c) => (
             <button
-              key={c.path}
+              key={c.conflictPath}
               type="button"
               role="option"
               aria-selected={c === selected}
               className={`conflict-item${c === selected ? ' active' : ''}`}
+              disabled={busy}
               onClick={() => setSelected(c)}
             >
               {basename(c.path)}
@@ -148,12 +154,12 @@ export function ConflictDialog(props: { conflicts: ConflictItem[]; onClose: () =
           )}
           <div className="modal-actions">
             <Button onClick={props.onClose}>稍后处理</Button>
-            <Button disabled={busy || localMissing} onClick={() => void resolve('keep-local')}>
+            <Button disabled={busy || localMissing || snapshot?.conflictPath !== selected.conflictPath} onClick={() => void resolve('keep-local')}>
               保留本地版本
             </Button>
             <Button
               variant="primary"
-              disabled={busy || cloudText === null}
+              disabled={busy || cloudText === null || snapshot?.conflictPath !== selected.conflictPath}
               onClick={() => void resolve('take-cloud')}
             >
               {busy ? '处理中…' : '采用云端版本'}

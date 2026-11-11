@@ -2,7 +2,7 @@ import { useEffect, useRef, useSyncExternalStore } from 'react';
 import type { SyncReport } from '@md/sync-core';
 import { useToast } from '@md/ui';
 import { useWorkspace } from '../state/workspace.js';
-import { loadSyncSettings, saveSyncSettings, subscribeSyncSettings } from './settings.js';
+import { loadSyncSettings, markSyncCompleted, subscribeSyncSettings, watchSyncConnection } from './settings.js';
 import { runSync } from './sync-adapter.js';
 
 export interface AutoSyncCallbacks {
@@ -35,27 +35,35 @@ export function useAutoSync(callbacks: AutoSyncCallbacks): void {
       void (async () => {
         const current = loadSyncSettings();
         if (!current?.autoSync) return;
-        const { w: cw, toast: t, callbacks: cb } = latest.current;
+        const { w: cw, toast: t } = latest.current;
+        const connection = watchSyncConnection(current);
         try {
           const flushed = await cw.flushAllOpen();
+          connection.throwIfAborted();
           if (!flushed) {
             t.show('后台同步前有文档保存失败，本轮跳过', { kind: 'error' });
             return;
           }
-          const report = await runSync(cw.ws, current);
+          const report = await runSync(cw.ws, current, connection, async () => {
+            const workspace = latest.current.w;
+            if (workspace.ws !== cw.ws) return;
+            await workspace.reconcileOpenDocs();
+            await workspace.refreshFiles();
+          });
+          connection.throwIfAborted();
           if (!report) return; // 手动同步进行中：本轮让位
-          await cw.reconcileOpenDocs();
-          await cw.refreshFiles();
-          saveSyncSettings({ ...current, lastSyncAt: Date.now() });
+          if (!markSyncCompleted(current)) return;
           if (report.conflicts.length > 0 || report.errors.length > 0) {
             const parts = [`推送 ${report.pushed}`, `拉取 ${report.pulled}`];
             if (report.conflicts.length) parts.push(`${report.conflicts.length} 个冲突需处理`);
             if (report.errors.length) parts.push(`${report.errors.length} 项待处理`);
             t.show(`后台同步完成：${parts.join('，')}`, { kind: 'info', durationMs: 8000 });
-            if (report.conflicts.length) cb.onConflicts(report.conflicts);
+            if (report.conflicts.length) latest.current.callbacks.onConflicts(report.conflicts);
           }
         } catch (err) {
-          console.warn('[auto-sync] 后台同步失败（下轮自动重试）：', err);
+          if (!connection.signal.aborted) console.warn('[auto-sync] 后台同步失败（下轮自动重试）：', err);
+        } finally {
+          connection.dispose();
         }
       })();
     }, Math.max(1, intervalMin) * 60_000);

@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
-import { ATTACHMENT_REF_PREFIX, InMemorySyncServer } from '@md/sync-core';
+import { ATTACHMENT_REF_PREFIX, InMemorySyncServer, type OpResult, type SyncOperation } from '@md/sync-core';
 import { FileAttachmentStore, FileStateBackend, type AttachmentBlobStore, type SyncStateBackend } from './backends.js';
 
 /**
@@ -66,7 +66,7 @@ export class SyncStore {
   /** 附件 GC 宽限期：提交后未立即被文档引用（上传→推送之间有窗口），
    *  宽限期内的孤儿不清理。默认 24 小时；测试可注入更小值。 */
   gcGraceMs = 24 * 60 * 60 * 1000;
-  private staged = new Map<string, { declaredHash: string; declaredSize: number; buf: Buffer; createdAt: number }>();
+  private staged = new Map<string, { declaredHash: string; declaredSize: number; chunks: Buffer[]; received: number; createdAt: number }>();
   private readonly stateBackend: SyncStateBackend;
   readonly blobs: AttachmentBlobStore;
 
@@ -91,8 +91,8 @@ export class SyncStore {
     await this.stateBackend.ensure?.();
     const state = await this.stateBackend.load();
     if (!state) return;
-    this.devices = state.devices ?? [];
-    this.attachments = new Map(Object.entries(state.attachments ?? {}));
+    this.devices = (state.devices ?? []).map((device) => ({ ...device }));
+    this.attachments = new Map(Object.entries(state.attachments ?? {}).map(([hash, record]) => [hash, { ...record }]));
     if (state.server) this.server.restoreSnapshot(state.server);
   }
 
@@ -105,13 +105,20 @@ export class SyncStore {
   }
 
   private saving: Promise<void> = Promise.resolve();
+  private attachmentMutation: Promise<unknown> = Promise.resolve();
+
+  private async mutateAttachments<T>(action: () => Promise<T>): Promise<T> {
+    const run = this.attachmentMutation.catch(() => undefined).then(action);
+    this.attachmentMutation = run;
+    return run;
+  }
 
   private async doSave(): Promise<void> {
     const state: PersistedState = {
       version: 1,
-      devices: this.devices,
+      devices: this.devices.map((device) => ({ ...device })),
       server: this.server.serialize(),
-      attachments: Object.fromEntries(this.attachments),
+      attachments: Object.fromEntries([...this.attachments].map(([hash, record]) => [hash, { ...record }])),
     };
     await this.stateBackend.save(state);
   }
@@ -145,6 +152,11 @@ export class SyncStore {
 
   // ---------- 附件（SYNC-04：init → 上传 → complete 哈希校验后提交） ----------
 
+  /** 引用确认与操作提交均同步执行，不能接受尚未提交或正在回收的附件。 */
+  applyOperation(op: SyncOperation, meta?: { deviceId?: string }): OpResult {
+    return this.server.applyOperation(op, { ...meta, hasAttachment: (hash) => this.hasAttachment(hash) });
+  }
+
   beginAttachment(uploadToken: string, hash: string, size: number): void {
     // 顺手清扫过期会话：init 后 1 小时内未完成的上传视为放弃，
     // 其暂存缓冲（可达声明上限）不能无限占用内存
@@ -152,32 +164,36 @@ export class SyncStore {
     for (const [token, entry] of this.staged) {
       if (now - entry.createdAt > STAGED_TTL_MS) this.staged.delete(token);
     }
-    this.staged.set(uploadToken, { declaredHash: hash, declaredSize: size, buf: Buffer.alloc(0), createdAt: now });
+    this.staged.set(uploadToken, { declaredHash: hash, declaredSize: size, chunks: [], received: 0, createdAt: now });
   }
 
   stageChunk(uploadToken: string, chunk: Buffer): number {
     const entry = this.staged.get(uploadToken);
     if (!entry) throw new UnknownUploadTokenError();
-    if (entry.buf.length + chunk.length > entry.declaredSize) {
+    if (entry.received + chunk.length > entry.declaredSize) {
       this.staged.delete(uploadToken);
       throw new UploadSizeExceededError(entry.declaredSize);
     }
-    entry.buf = Buffer.concat([entry.buf, chunk]);
-    return entry.buf.length;
+    entry.chunks.push(Buffer.from(chunk));
+    entry.received += chunk.length;
+    return entry.received;
   }
 
   async completeAttachment(uploadToken: string): Promise<{ attachmentId: string; size: number }> {
-    const entry = this.staged.get(uploadToken);
-    if (!entry || entry.buf.length === 0) throw new UnknownUploadTokenError();
-    const hash = createHash('sha256').update(entry.buf).digest('hex');
-    if (hash !== entry.declaredHash || entry.buf.length !== entry.declaredSize) {
+    return this.mutateAttachments(async () => {
+      const entry = this.staged.get(uploadToken);
+      if (!entry || entry.received === 0) throw new UnknownUploadTokenError();
+      const bytes = Buffer.concat(entry.chunks, entry.received);
+      const hash = createHash('sha256').update(bytes).digest('hex');
+      if (hash !== entry.declaredHash || bytes.length !== entry.declaredSize) {
+        this.staged.delete(uploadToken);
+        throw new HashMismatchError();
+      }
+      await this.blobs.put(hash, bytes);
+      this.attachments.set(hash, { size: bytes.length, committedAt: Date.now() });
       this.staged.delete(uploadToken);
-      throw new HashMismatchError();
-    }
-    await this.blobs.put(hash, entry.buf);
-    this.attachments.set(hash, { size: entry.buf.length, committedAt: Date.now() });
-    this.staged.delete(uploadToken);
-    return { attachmentId: hash, size: entry.buf.length };
+      return { attachmentId: hash, size: bytes.length };
+    });
   }
 
   hasAttachment(hash: string): boolean {
@@ -221,19 +237,28 @@ export class SyncStore {
     scanned: number;
     deleted: string[];
     kept: number;
+    errors: Array<{ hash: string; message: string }>;
   }> {
-    const graceMs = options.graceMs ?? this.gcGraceMs;
-    const cutoff = Date.now() - graceMs;
-    const referenced = this.referencedAttachmentHashes();
-    const scanned = this.attachments.size;
-    const deleted: string[] = [];
-    for (const [hash, record] of this.attachments) {
-      if (referenced.has(hash)) continue;
-      if (record.committedAt > cutoff) continue;
-      this.attachments.delete(hash);
-      deleted.push(hash);
-      await this.blobs.delete(hash);
-    }
-    return { scanned, deleted, kept: scanned - deleted.length };
+    return this.mutateAttachments(async () => {
+      const graceMs = options.graceMs ?? this.gcGraceMs;
+      const cutoff = Date.now() - graceMs;
+      const candidates = [...this.attachments];
+      const deleted: string[] = [];
+      const errors: Array<{ hash: string; message: string }> = [];
+      for (const [hash, record] of candidates) {
+        // 删除上一份附件时可能收到新的引用操作，逐项重新检查。
+        if (record.committedAt > cutoff || this.referencedAttachmentHashes().has(hash)) continue;
+        // 先阻止新引用；complete 与 GC 串行，不能在删除进行中重写同一 blob。
+        this.attachments.delete(hash);
+        try {
+          await this.blobs.delete(hash);
+          deleted.push(hash);
+        } catch (err) {
+          this.attachments.set(hash, record);
+          errors.push({ hash, message: err instanceof Error ? err.message : String(err) });
+        }
+      }
+      return { scanned: candidates.length, deleted, kept: candidates.length - deleted.length, errors };
+    });
   }
 }

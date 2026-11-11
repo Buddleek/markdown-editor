@@ -26,7 +26,7 @@ import { useTheme, useToast } from '@md/ui';
 import { useWorkspace } from '../state/workspace.js';
 import { createLivePreview, renderedBlockClickPos, renderedLinkUrlAt } from '../editor/live-preview.js';
 import { toggleBold, toggleItalic } from '../lib/format.js';
-import { toBlobPart } from '../lib/export.js';
+import { AssetUrlCache } from '../lib/asset-url-cache.js';
 
 function selectionOf(state: EditorState): SelectionRange {
   return state.selection.main;
@@ -35,6 +35,11 @@ function selectionOf(state: EditorState): SelectionRange {
 /** 已渲染链接的点击导航：内部 md 文档直接打开；工作区其他文件提示；
  *  外部链接（仅 http(s)/mailto）新窗口；纯锚点与其他 scheme 不导航。 */
 async function openRenderedLink(url: string, path: string, openDoc: (p: string) => Promise<void>, toastError: (msg: string) => void): Promise<void> {
+  url = url.trim();
+  if (/^(https?:\/\/|mailto:|\/\/)/i.test(url)) {
+    window.open(url, '_blank', 'noopener,noreferrer');
+    return;
+  }
   let target: string | null = null;
   try {
     target = resolveRelativeLink(path, url);
@@ -43,7 +48,6 @@ async function openRenderedLink(url: string, path: string, openDoc: (p: string) 
     return;
   }
   if (target === null) {
-    if (/^(https?:\/\/|mailto:)/i.test(url.trim())) window.open(url, '_blank', 'noopener,noreferrer');
     return;
   }
   if (!isMarkdownPath(target)) {
@@ -63,7 +67,7 @@ export function EditorPane() {
   // CR10：Compartment 由挂载效果按缓存身份确定（恢复缓存状态时沿用旧实例）
   const themeCompRef = useRef<Compartment | null>(null);
   const liveCompRef = useRef<Compartment | null>(null);
-  const assetUrls = useRef(new Map<string, string>());
+  const assetCacheRef = useRef<AssetUrlCache | null>(null);
 
   // 实时渲染的资产解析：文档相对路径优先，根相对兜底；URL 缓存去重。
   // theme 进配置：变化时重建装饰层（mermaid 图表随主题重渲染，R05）
@@ -71,10 +75,9 @@ export function EditorPane() {
     () => ({
       theme: resolved,
       resolveAsset: async (src: string): Promise<string | null> => {
-        if (!w.activePath) return null;
         let target: string | null = null;
         try {
-          target = resolveRelativeLink(w.activePath, src);
+          target = resolveRelativeLink(path, src);
         } catch {
           target = null;
         }
@@ -85,30 +88,26 @@ export function EditorPane() {
             return null;
           }
         }
-        const cached = assetUrls.current.get(target);
-        if (cached) return cached;
-        try {
-          const bytes = await w.ws.readAsset(target);
-          const url = URL.createObjectURL(new Blob([toBlobPart(bytes)]));
-          assetUrls.current.set(target, url);
-          return url;
-        } catch {
-          return null;
-        }
+        return assetCacheRef.current?.resolve(target) ?? null;
       },
       renderFragment: (md: string) => renderMarkdown(md),
+      openLink: (url: string) => {
+        void openRenderedLink(url, path, w.openDoc, (msg) => toast.show(msg, { kind: 'error' }));
+      },
     }),
-    [w.activePath, w.ws, resolved],
+    [path, doc, w.ws, w.openDoc, resolved, toast.show],
   );
 
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
     const session = doc.session;
+    const assetCache = new AssetUrlCache((target) => w.ws.readAsset(target));
+    assetCacheRef.current = assetCache;
 
     const insertAssets = async (files: FileList | File[], view: EditorView): Promise<boolean> => {
       // 只读文档（非 UTF-8）不允许程序化插入，防止自动保存写坏原文件
-      if (view.state.readOnly) return false;
+      if (w.editorViewRef.current !== view || view.state.readOnly) return false;
       const items = Array.from(files);
       const images = items.filter((f) => f.type.startsWith('image/'));
       const docs = items.filter((f) => /\.(md|markdown|txt)$/i.test(f.name) && !f.type.startsWith('image/'));
@@ -116,6 +115,7 @@ export function EditorPane() {
       let insertText = '';
       for (const image of images) {
         const bytes = new Uint8Array(await image.arrayBuffer());
+        if (w.editorViewRef.current !== view) return handled;
         const assetPath = await w.ws.putAsset(bytes, image.type || 'application/octet-stream');
         // 以当前文档为基准生成相对引用，保证任意目录下的文档都能解析
         insertText += `![](${relativeLink(path, assetPath)})\n`;
@@ -124,12 +124,14 @@ export function EditorPane() {
       if (docs.length > 0) {
         const imported: Array<{ name: string; bytes: Uint8Array }> = [];
         for (const d of docs) imported.push({ name: d.name, bytes: new Uint8Array(await d.arrayBuffer()) });
+        if (w.editorViewRef.current !== view) return handled;
         const written = await w.ws.importFiles(imported);
+        if (w.editorViewRef.current !== view) return handled;
         void w.refreshFiles();
         for (const p of written) void w.openDoc(p);
         handled = true;
       }
-      if (insertText) {
+      if (insertText && w.editorViewRef.current === view && w.isSessionOpen(path, session)) {
         const pos = view.state.selection.main.head;
         view.dispatch({
           changes: { from: pos, insert: insertText },
@@ -193,7 +195,10 @@ export function EditorPane() {
     themeCompRef.current = themeComp;
     liveCompRef.current = liveComp;
     const state = cacheHit
-      ? (cached.state as EditorState)
+      ? (cached.state as EditorState).update({ effects: [
+          themeComp.reconfigure(resolved === 'dark' ? oneDark : []),
+          liveComp.reconfigure(createLivePreview(liveConfig)),
+        ] }).state
       : EditorState.create({
           doc: session.text,
           extensions: [
@@ -241,7 +246,9 @@ export function EditorPane() {
                 const files = event.clipboardData?.files;
                 if (files && files.length > 0) {
                   event.preventDefault();
-                  void insertAssets(files, view);
+                  void insertAssets(files, view).catch((error: unknown) => {
+                    if (w.editorViewRef.current === view) toast.show(`导入失败：${error instanceof Error ? error.message : String(error)}`, { kind: 'error' });
+                  });
                   return true;
                 }
                 return false;
@@ -250,7 +257,9 @@ export function EditorPane() {
                 const files = event.dataTransfer?.files;
                 if (files && files.length > 0) {
                   event.preventDefault();
-                  void insertAssets(files, view);
+                  void insertAssets(files, view).catch((error: unknown) => {
+                    if (w.editorViewRef.current === view) toast.show(`导入失败：${error instanceof Error ? error.message : String(error)}`, { kind: 'error' });
+                  });
                   return true;
                 }
                 return false;
@@ -273,11 +282,11 @@ export function EditorPane() {
       }
       w.editorViewRef.current = null;
       view.destroy();
-      for (const url of assetUrls.current.values()) URL.revokeObjectURL(url);
-      assetUrls.current.clear();
+      assetCache.dispose();
+      if (assetCacheRef.current === assetCache) assetCacheRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [path, w.editorEpoch, doc.encodingOk]);
+  }, [path, doc]);
 
   // 主题切换：不重建视图，只重配主题 compartment（撤销历史保留）
   useEffect(() => {

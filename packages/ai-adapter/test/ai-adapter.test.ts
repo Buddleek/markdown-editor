@@ -55,6 +55,47 @@ describe('StaticConsentGate', () => {
 });
 
 describe('HttpAIProvider', () => {
+  it.each([
+    ['https://ai.example', 'https://ai.example/v1/chat/completions'],
+    ['https://ai.example/v1/', 'https://ai.example/v1/chat/completions'],
+    ['https://ai.example/proxy/v1', 'https://ai.example/proxy/v1/chat/completions'],
+    ['https://ai.example/v1/chat/completions/', 'https://ai.example/v1/chat/completions'],
+    ['https://ai.example/v1/?tenant=test', 'https://ai.example/v1/chat/completions?tenant=test'],
+  ])('正常拼接地址 %s', async (endpoint, expected) => {
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] })));
+    await new HttpAIProvider({ endpoint, model: 'm', fetchImpl }).rewrite(makeRequest());
+    expect(fetchImpl).toHaveBeenCalledWith(expected, expect.anything());
+  });
+
+  it('已取消的 signal 不再发出网络请求', async () => {
+    const fetchImpl = vi.fn();
+    const controller = new AbortController();
+    const reason = new Error('cancelled before sending');
+    controller.abort(reason);
+    const provider = new HttpAIProvider({ endpoint: 'https://ai.example/v1', model: 'm', fetchImpl });
+    await expect(provider.rewrite(makeRequest(), controller.signal)).rejects.toBe(reason);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('响应解析期间取消后不得返回可接受的结果', async () => {
+    const controller = new AbortController();
+    const reason = new Error('cancelled while reading');
+    const fetchImpl = vi.fn(async () => {
+      controller.abort(reason);
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'too late' } }] }));
+    });
+    const provider = new HttpAIProvider({ endpoint: 'https://ai.example', model: 'm', fetchImpl });
+    await expect(provider.rewrite(makeRequest(), controller.signal)).rejects.toBe(reason);
+  });
+
+  it('正确读取分段文本结果，不把对象变为正文', async () => {
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { content: [
+      { type: 'text', text: 'first ' }, { type: 'text', text: 'second' }, { type: 'image', url: 'ignored' },
+    ] } }] })));
+    const result = await new HttpAIProvider({ endpoint: 'https://ai.example', model: 'm', fetchImpl }).rewrite(makeRequest());
+    expect(result.replacement).toBe('first second');
+  });
+
   it('发送最小上下文（选区+指令+可选前后文，无整篇文档），带鉴权头与模型', async () => {
     const fetchImpl = vi.fn(async () =>
       new Response(JSON.stringify({ choices: [{ message: { content: '改写结果' } }] }), { status: 200 }),

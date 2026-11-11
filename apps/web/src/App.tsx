@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useToast } from '@md/ui';
 import { isMarkdownPath } from '@md/workspace-core';
 import { useWorkspace } from './state/workspace.js';
@@ -35,16 +35,19 @@ export function App() {
     onConflicts: (items) => setConflicts([...items]),
   });
 
-  // PWA 更新提示（草稿已自动保存，刷新安全）
-  useEffect(() => {
-    registerServiceWorker(() => {
-      toast.show('发现新版本，已为您准备好更新', {
+  const current = useRef({ w, toast });
+  current.current = { w, toast };
+  // 刷新前冲刷最新草稿；保存失败时保留当前页面。
+  useEffect(() => registerServiceWorker(() => {
+      current.current.toast.show('发现新版本，已为您准备好更新', {
         kind: 'info',
         durationMs: 30000,
-        actions: [{ label: '刷新更新', run: applyUpdateAndReload }],
+        actions: [{ label: '刷新更新', run: async () => {
+          if (await current.current.w.flushAllOpen()) applyUpdateAndReload();
+          else current.current.toast.show('请先保存更改或处理保存冲突，再刷新更新', { kind: 'error' });
+        } }],
       });
-    });
-  }, [toast]);
+    }), []);
 
   // 全局快捷键：Alt+N 新建
   useEffect(() => {
@@ -87,7 +90,7 @@ export function App() {
         {w.activeDoc && w.activePath ? (
           <div className="content">
             <div className="editor-pane">
-              <EditorPane key={`${w.activePath}:${w.editorEpoch}`} />
+              <EditorPane key={w.activePath} />
             </div>
             <OutlinePanel />
           </div>

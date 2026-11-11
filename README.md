@@ -2,12 +2,13 @@
 
 > 依据《全平台 Markdown 编辑器项目计划书 v0.1》（2026-10-12 立项建议稿）建立的仓库。
 > 定位：**以 Markdown 原文为基础、本地优先、跨端可续写、可选接入 AI 的写作工具。**
-> 当前状态：脚手架 + Web MVP 基础实现；桌面容器（Tauri 2）与同步/AI 为接口与文档就绪。
+> 当前状态：Web 写作、同步服务与可选 AI 已实现基础闭环；桌面容器（Tauri 2）已接入，平台验收边界见下文。
 
 ## 快速开始
 
 ```bash
-pnpm install          # Node ≥ 20，pnpm ≥ 9
+pnpm install --frozen-lockfile # Node ≥ 22.13（CI 用 24），pnpm 11.21.0
+pnpm typecheck         # 无需提前构建
 pnpm dev              # 启动 Web 版（http://localhost:5173）
 pnpm test             # 单元 + 场景测试（Vitest）
 pnpm build            # 构建全部包（含类型检查）
@@ -23,7 +24,7 @@ cd apps/native && pnpm dev
 apps/
   web/           React + Vite + CodeMirror 6（PWA，离线可用）
   native/        Tauri 2 桌面容器（复用 web/dist；Rust 侧含 fs/dialog 插件与能力白名单）
-  sync-server/   基础同步服务 —— 按计划延后，仅协议文档（M4 实现）
+  sync-server/   Fastify 同步服务（设备令牌、变更日志、附件及可选 PostgreSQL/S3 后端）
 packages/
   editor-core/         EditorSession 版本号 · 串行保存队列 · 自动保存调度
   markdown-renderer/   unified/remark/rehype + 消毒（唯一渲染管线）
@@ -72,6 +73,7 @@ docs/                  prd · architecture · adr/ · markdown-compatibility · 
   持久化申请、占用显示与「导出 ZIP」备份入口，请定期备份。
 - 原始 HTML、网络图片、外部链接按不可信输入处理：消毒管线 + 默认拦截网络图片 + 危险协议剥除。
 - 同步与 AI 默认关闭；「本地优先」不代表内容永不离开设备——启用云能力时会在界面明示发送范围。
+- 同步连接仅授权当前工作区。升级后，旧版未绑定工作区的连接需在设置中重新连接；切换目录不会自动沿用原连接。
 - 普通 HTTPS 同步不会被宣传为端到端加密。
 
 ## 文档

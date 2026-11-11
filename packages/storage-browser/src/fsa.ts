@@ -52,7 +52,7 @@ export class FileSystemAccessStorage implements StorageProvider {
   readonly displayName: string;
 
   private static readonly MAX_ENTRIES = 5000;
-  private static readonly SKIP_DIRS = new Set(['.git', 'node_modules']);
+  private static readonly SKIP_DIRS = new Set(['.git', 'node_modules', '.md-editor-cache']);
 
   /** 最近一次 list() 是否因条目超限被截断（P2-8）。截断的列表用于同步
    *  会把「未列出的文件」误判为已删除并推送墓碑——同步前必须检查。 */
@@ -146,13 +146,8 @@ export class FileSystemAccessStorage implements StorageProvider {
     const dir = await this.dir(dirPart, true);
     // 乐观并发：外部修改检测（文件被其他程序改过则拒绝，计划书 5.2）
     if (opts?.expectedMtimeMs !== undefined) {
-      try {
-        const existing = await (await dir.getFileHandle(name)).getFile();
-        if (existing.lastModified !== opts.expectedMtimeMs) throw new ExternalChangeError(path);
-      } catch (err) {
-        if (err instanceof ExternalChangeError) throw err;
-        // 文件不存在：视为可写
-      }
+      const existing = await (await dir.getFileHandle(name)).getFile();
+      if (existing.lastModified !== opts.expectedMtimeMs) throw new ExternalChangeError(path);
     }
     const writable = await (await dir.getFileHandle(name, { create: true })).createWritable();
     await writable.write(bytes as BufferSource);
@@ -211,12 +206,12 @@ export class OpfsMetadata implements MetadataStore {
   private async readValues(): Promise<Record<string, unknown>> {
     const file = await (await this.fileHandle()).getFile();
     const text = await file.text();
-    if (!text) return {}; // 首次创建的空文件
+    if (!text) return Object.create(null) as Record<string, unknown>; // 首次创建的空文件
     const parsed: unknown = JSON.parse(text);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new Error('工作区元数据格式损坏');
     }
-    return parsed as Record<string, unknown>;
+    return Object.assign(Object.create(null), parsed) as Record<string, unknown>;
   }
 
   private async writeValues(values: Record<string, unknown>): Promise<void> {
@@ -268,7 +263,7 @@ function encodeMetaValue(value: unknown): unknown {
   }
   if (Array.isArray(value)) return value.map(encodeMetaValue);
   if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
+    const out: Record<string, unknown> = Object.create(null);
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = encodeMetaValue(v);
     return out;
   }
@@ -290,7 +285,7 @@ function reviveMetaValue(value: unknown): unknown {
       for (const k of keys) bytes[Number(k)] = Number(record[k]);
       return bytes;
     }
-    const out: Record<string, unknown> = {};
+    const out: Record<string, unknown> = Object.create(null);
     for (const [k, v] of Object.entries(record)) out[k] = reviveMetaValue(v);
     return out;
   }
@@ -320,12 +315,17 @@ function base64ToUint8Array(base64: string): Uint8Array {
  */
 export async function ensureWorkspaceId(root: DirectoryHandle): Promise<string> {
   const metaDir = (await root.getDirectoryHandle('.md-editor', { create: true })) as DirectoryHandle;
+  let existing: FileSystemFileHandle | undefined;
   try {
-    const file = await (await metaDir.getFileHandle('workspace-id')).getFile();
+    existing = await metaDir.getFileHandle('workspace-id');
+  } catch (error) {
+    if (!(error instanceof Error) || error.name !== 'NotFoundError') throw error;
+  }
+  if (existing) {
+    const file = await existing.getFile();
     const id = (await file.text()).trim();
     if (id) return id;
-  } catch {
-    // 不存在：首次打开该目录
+    throw new Error('工作区身份文件为空，无法安全创建新身份');
   }
   const id = crypto.randomUUID();
   const writable = await (await metaDir.getFileHandle('workspace-id', { create: true })).createWritable();

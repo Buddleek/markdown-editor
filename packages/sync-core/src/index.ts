@@ -18,9 +18,9 @@ export interface SyncOperation {
   /** 客户端所基于的服务器版本；0 表示新建 */
   baseRevision: number;
   type: OpType;
-  /** upsert: { content } 或 { attachmentHash }（二选一，附件通道 SYNC-04）；
-   *  rename: { toPath } */
-  payload: { content?: string; toPath?: string; attachmentHash?: string };
+  /** upsert: { content } 或 { attachmentHash }（二选一），path 为当前工作区路径；
+   *  rename: { toPath }。旧客户端更新原路径未变的文档时可省略 path。 */
+  payload: { content?: string; toPath?: string; attachmentHash?: string; path?: string };
   /** 客户端时间仅用于排序展示，绝不用于版本判定 */
   clientTime: number;
 }
@@ -38,6 +38,8 @@ export function parseAttachmentRef(content: string): string | null {
 export interface OpResult {
   operationId: string;
   status: OpStatus;
+  /** 服务端确认的稳定身份；旧服务端可能不返回。 */
+  documentId?: string;
   /** applied/duplicate 时的新版本号 */
   revision?: number;
   /** conflict 时的服务器当前版本 */
@@ -111,24 +113,44 @@ export class InMemorySyncServer {
     return next;
   }
 
-  applyOperation(op: SyncOperation, meta?: { deviceId?: string }): OpResult {
+  applyOperation(op: SyncOperation, meta?: { deviceId?: string; hasAttachment?: (hash: string) => boolean }): OpResult {
     if (!op.operationId || !isSafeSyncPath(op.documentId) ||
         !Number.isSafeInteger(op.baseRevision) || op.baseRevision < 0 ||
         !['upsert', 'rename', 'delete'].includes(op.type) ||
         !op.payload || typeof op.payload !== 'object' ||
-        (op.type === 'rename' && !isSafeSyncPath(op.payload.toPath))) {
+        (op.type === 'rename' && !isSafeSyncPath(op.payload.toPath)) ||
+        (op.type === 'upsert' && op.payload.path !== undefined && !isSafeSyncPath(op.payload.path))) {
       return { operationId: op.operationId, status: 'rejected', reason: '无效的同步操作或工作区相对路径' };
     }
     const prior = this.seen.get(op.operationId);
     if (prior) return { ...prior, status: prior.status === 'applied' ? 'duplicate' : prior.status };
 
+    const requestedPath = op.type === 'upsert' ? op.payload.path : undefined;
+    const creatingAtPath = requestedPath !== undefined && op.baseRevision === 0;
+    if (creatingAtPath) {
+      op = { ...op, documentId: this.documentIdForCreate(requestedPath) };
+    }
     const current = this.revisions.get(op.documentId) ?? 0;
-    if (op.baseRevision !== current) {
+    const currentPath = this.currentPathOf(op.documentId);
+    if (op.type === 'upsert' && requestedPath === undefined && currentPath !== op.documentId) {
+      // 旧客户端可能已给重建文件误记非零基线。缺少路径时无法确认它编辑的是哪一份文档。
+      const result: OpResult = {
+        operationId: op.operationId,
+        status: 'rejected',
+        reason: `更新已改名文档需要提供当前路径，请升级客户端：${currentPath}`,
+      };
+      this.seen.set(op.operationId, result);
+      return result;
+    }
+    if (op.baseRevision !== current || (current > 0 && requestedPath !== undefined && requestedPath !== currentPath)) {
       const result: OpResult = {
         operationId: op.operationId,
         status: 'conflict',
+        documentId: op.documentId,
         serverRevision: current,
-        reason: `基线版本不匹配：客户端基于 ${op.baseRevision}，服务器为 ${current}`,
+        reason: requestedPath !== undefined && requestedPath !== currentPath
+          ? `文档已移动：${requestedPath} → ${currentPath}`
+          : `基线版本不匹配：客户端基于 ${op.baseRevision}，服务器为 ${current}`,
       };
       this.seen.set(op.operationId, result);
       return result;
@@ -142,6 +164,11 @@ export class InMemorySyncServer {
     }
 
     if (op.type === 'rename') {
+      if (!this.contents.has(op.documentId) || this.tombstones.has(op.documentId)) {
+        const rejected: OpResult = { operationId: op.operationId, status: 'rejected', reason: '不能改名不存在或已删除的文档' };
+        this.seen.set(op.operationId, rejected);
+        return rejected;
+      }
       if (!op.payload.toPath) {
         const rejected: OpResult = { operationId: op.operationId, status: 'rejected', reason: '缺少 toPath' };
         this.seen.set(op.operationId, rejected);
@@ -150,7 +177,7 @@ export class InMemorySyncServer {
       // 目标路径已被其他文档占用时拒绝：放行会让两台设备在拉取时互相覆盖
       const target = op.payload.toPath;
       const occupied = [...this.revisions.keys()].some(
-        (doc) => doc !== op.documentId && this.currentPathOf(doc) === target,
+        (doc) => doc !== op.documentId && !this.tombstones.has(doc) && this.currentPathOf(doc) === target,
       );
       if (occupied) {
         const rejected: OpResult = {
@@ -178,21 +205,30 @@ export class InMemorySyncServer {
       this.seen.set(op.operationId, rejected);
       return rejected;
     }
-    // 路径占用检查（与 rename 同口径）：另一文档的当前路径等于本 documentId
-    // 时拒绝——放行会让两台设备在拉取时互相覆盖同路径文件，且对端把变更
-    // 当作自己的回声外旧版本而静默丢弃。墓碑文档不占用路径。
-    const upsertOccupied = [...this.revisions.keys()].some(
-      (doc) => doc !== op.documentId && !this.tombstones.has(doc) && this.currentPathOf(doc) === op.documentId,
+    if (hasAttachment && !/^[0-9a-f]{64}$/.test(op.payload.attachmentHash!)) {
+      const rejected: OpResult = { operationId: op.operationId, status: 'rejected', reason: '附件哈希必须是 64 位十六进制字符串' };
+      this.seen.set(op.operationId, rejected);
+      return rejected;
+    }
+    if (hasAttachment && meta?.hasAttachment && !meta.hasAttachment(op.payload.attachmentHash!)) {
+      // 临时上传/GC 竞态不记入幂等结果，重新上传后同一操作可以重试。
+      return { operationId: op.operationId, status: 'rejected', reason: '附件尚未上传或已被回收，请重新上传' };
+    }
+    // 用当前路径查重。改名后 documentId 对应的原路径可由另一文档使用。
+    const targetPath = requestedPath ?? currentPath;
+    const upsertOccupied = !creatingAtPath && [...this.revisions.keys()].some(
+      (doc) => doc !== op.documentId && !this.tombstones.has(doc) && this.currentPathOf(doc) === targetPath,
     );
     if (upsertOccupied) {
       const rejected: OpResult = {
         operationId: op.operationId,
         status: 'rejected',
-        reason: `目标路径已被占用：${op.documentId}`,
+        reason: `目标路径已被占用：${targetPath}`,
       };
       this.seen.set(op.operationId, rejected);
       return rejected;
     }
+    if (targetPath !== currentPath) this.paths.set(op.documentId, targetPath);
     this.tombstones.delete(op.documentId);
     if (hasAttachment) {
       // 二进制文档：服务器不存内容，仅登记附件引用（字节在附件存储中按哈希寻址）
@@ -206,7 +242,21 @@ export class InMemorySyncServer {
     return this.commit(op, { content: op.payload.content! }, meta?.deviceId);
   }
 
-  /** 文档当前对外路径（documentId 即初始路径，rename 后以 paths 映射为准）。 */
+  /** 先按路径查找同名文档（含墓碑），延续首次推送冲突和重建语义。 */
+  private documentIdForCreate(path: string): string {
+    let tombstone: string | undefined;
+    for (const documentId of this.revisions.keys()) {
+      if (this.currentPathOf(documentId) !== path) continue;
+      if (!this.tombstones.has(documentId)) return documentId;
+      tombstone ??= documentId;
+    }
+    if (tombstone !== undefined) return tombstone;
+    let documentId = path;
+    while (this.revisions.has(documentId)) documentId = `sync-doc-${crypto.randomUUID()}`;
+    return documentId;
+  }
+
+  /** 文档当前对外路径。改名或重用旧路径后，路径与身份分开存储。 */
   private currentPathOf(documentId: string): string {
     return this.paths.get(documentId) ?? documentId;
   }
@@ -224,7 +274,7 @@ export class InMemorySyncServer {
       ...extra,
     };
     this.log.push(change);
-    const result: OpResult = { operationId: op.operationId, status: 'applied', revision };
+    const result: OpResult = { operationId: op.operationId, status: 'applied', documentId: op.documentId, revision };
     this.seen.set(op.operationId, result);
     return result;
   }
@@ -236,8 +286,9 @@ export class InMemorySyncServer {
       contents: [...this.contents.entries()],
       paths: [...this.paths.entries()],
       tombstones: [...this.tombstones],
-      log: this.log,
-      seen: [...this.seen.entries()],
+      // 保存后端可能异步序列化；快照不能继续接收下一次提交或外部修改。
+      log: this.log.map((change) => ({ ...change })),
+      seen: [...this.seen.entries()].map(([id, result]) => [id, { ...result }]),
       logOffset: this.logOffset,
     };
   }
@@ -248,8 +299,8 @@ export class InMemorySyncServer {
     this.contents = new Map(snapshot.contents);
     this.paths = new Map(snapshot.paths);
     this.tombstones = new Set(snapshot.tombstones);
-    this.log = snapshot.log;
-    this.seen = new Map(snapshot.seen);
+    this.log = snapshot.log.map((change) => ({ ...change }));
+    this.seen = new Map(snapshot.seen.map(([id, result]) => [id, { ...result }]));
     this.logOffset = snapshot.logOffset ?? 0;
   }
 
@@ -272,28 +323,26 @@ export class InMemorySyncServer {
     if (this.log.length <= keep) return { trimmed: 0, snapshotEntries: 0 };
     const drop = this.log.length;
     const snapshot: ServerChange[] = [];
-    for (const [documentId, content] of this.contents) {
+    // 按身份建立顺序重放。旧身份的改名或墓碑先释放原路径，后建身份才能接管该路径。
+    for (const [documentId, revision] of this.revisions) {
+      const path = this.currentPathOf(documentId);
+      if (this.tombstones.has(documentId)) {
+        snapshot.push({ documentId, path, revision, operationId: null, type: 'delete', deleted: true });
+        continue;
+      }
+      const content = this.contents.get(documentId);
+      if (content === undefined) continue;
       const attachmentHash = content.startsWith(ATTACHMENT_REF_PREFIX)
         ? content.slice(ATTACHMENT_REF_PREFIX.length)
         : undefined;
       snapshot.push({
         documentId,
-        path: this.currentPathOf(documentId),
-        revision: this.revisions.get(documentId) ?? 0,
+        path,
+        revision,
         operationId: null,
         type: 'upsert',
         deleted: false,
         ...(attachmentHash !== undefined ? { attachmentHash } : { content }),
-      });
-    }
-    for (const documentId of this.tombstones) {
-      snapshot.push({
-        documentId,
-        path: this.currentPathOf(documentId),
-        revision: this.revisions.get(documentId) ?? 0,
-        operationId: null,
-        type: 'delete',
-        deleted: true,
       });
     }
     this.log = snapshot;

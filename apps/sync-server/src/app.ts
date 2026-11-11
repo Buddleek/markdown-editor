@@ -158,7 +158,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
   });
 
   app.post('/v1/sync/operations', async (request, reply) => {
-    const body = request.body as Partial<SyncOperation> & { deviceId?: string };
+    const body = (request.body ?? {}) as Partial<SyncOperation> & { deviceId?: string };
     if (
       typeof body.operationId !== 'string' ||
       typeof body.documentId !== 'string' ||
@@ -171,7 +171,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
     const device = (request as unknown as { device: { deviceId: string } }).device;
     // 归因只信鉴权令牌：若采信请求体 deviceId，设备 B 可把变更伪冒成 A 的，
     // A 拉取时按“自己的回声”跳过——这些变更将对 A 永久不可见
-    const result = store.server.applyOperation(body as SyncOperation, { deviceId: device.deviceId });
+    const result = store.applyOperation(body as SyncOperation, { deviceId: device.deviceId });
     if (result.status === 'rejected') {
       await reply.code(422).send({ code: 'OP_REJECTED', ...result });
       return;
@@ -180,7 +180,8 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
     // 孤儿附件得以清理。GC 失败不阻塞操作本身。
     if (body.type === 'delete' && result.status === 'applied') {
       try {
-        await store.gcAttachments();
+        const gc = await store.gcAttachments();
+        if (gc.errors.length > 0) request.log.warn({ errors: gc.errors }, '部分附件 GC 失败，将重试');
       } catch (err) {
         request.log.warn({ err }, '附件 GC 失败（不影响本次操作）');
       }
@@ -215,9 +216,9 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
   });
 
   app.post('/v1/attachments/init', async (request, reply) => {
-    const body = request.body as { hash?: string; size?: number };
+    const body = (request.body ?? {}) as { hash?: string; size?: number };
     const hash = body.hash ?? '';
-    if (!/^[0-9a-f]{64}$/.test(hash) || typeof body.size !== 'number' || body.size <= 0) {
+    if (!/^[0-9a-f]{64}$/.test(hash) || typeof body.size !== 'number' || !Number.isSafeInteger(body.size) || body.size <= 0) {
       await reply.code(400).send({ code: 'BAD_REQUEST', message: '需要 64 位十六进制哈希与正数 size' });
       return;
     }
@@ -248,7 +249,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
   });
 
   app.post('/v1/attachments/complete', async (request, reply) => {
-    const body = request.body as { uploadToken?: string };
+    const body = (request.body ?? {}) as { uploadToken?: string };
     if (typeof body.uploadToken !== 'string') {
       await reply.code(400).send({ code: 'BAD_REQUEST', message: '缺少 uploadToken' });
       return;
@@ -262,7 +263,11 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
         await reply.code(400).send({ code: 'HASH_MISMATCH', message: err.message });
         return;
       }
-      await reply.code(404).send({ code: 'UNKNOWN_UPLOAD', message: '上传会话不存在' });
+      if (err instanceof Error && err.name === 'UnknownUploadTokenError') {
+        await reply.code(404).send({ code: 'UNKNOWN_UPLOAD', message: '上传会话不存在' });
+        return;
+      }
+      throw err;
     }
   });
 

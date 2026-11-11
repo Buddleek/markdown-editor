@@ -4,6 +4,52 @@ import type { WorkspaceService } from '@md/workspace-core';
 import { workspaceAsSyncSource } from '../src/lib/sync-adapter.js';
 
 describe('工作区同步快照', () => {
+  it('已收到响应但仍等待本地快照时停用，不再写正文或推进游标', async () => {
+    const controller = new AbortController();
+    let listings = 0;
+    let writes = 0;
+    const ws = {
+      listAllFiles: async () => {
+        if (++listings > 1) controller.abort();
+        return [];
+      },
+      storage: { write: async () => { writes++; } },
+      metadata: { get: async () => undefined, set: async () => { if (controller.signal.aborted) writes++; } },
+    } as unknown as WorkspaceService;
+    const source = workspaceAsSyncSource(ws, 'server/device', () => controller.signal.throwIfAborted());
+    const engine = new WorkspaceSyncEngine(source, {
+      applyOperation: async () => { throw new Error('不应推送'); },
+      listChanges: async () => ({ cursor: '1', hasMore: false, changes: [{
+        documentId: 'remote.md', path: 'remote.md', content: '远端正文', deleted: false,
+        type: 'upsert', revision: 1, operationId: 'remote', deviceId: 'remote',
+      }] }),
+    }, 'local');
+    await expect(engine.syncNow()).rejects.toThrow();
+    expect(controller.signal.aborted).toBe(true);
+    expect(writes).toBe(0);
+  });
+  it('连接不同服务器或重新注册设备时，不复用旧同步游标与文件基线', async () => {
+    const first = new InMemorySyncServer();
+    const second = new InMemorySyncServer();
+    const meta = new Map<string, unknown>();
+    const ws = {
+      listAllFiles: async () => [{ path: 'draft.md' }],
+      storage: { read: async () => new TextEncoder().encode('本地文稿') },
+      metadata: {
+        get: async (key: string) => structuredClone(meta.get(key)),
+        set: async (key: string, value: unknown) => { meta.set(key, structuredClone(value)); },
+      },
+    } as unknown as WorkspaceService;
+    for (const [server, key] of [[first, 'server-a/device-a'], [second, 'server-b/device-b']] as const) {
+      const engine = new WorkspaceSyncEngine(workspaceAsSyncSource(ws, key), {
+        applyOperation: async (op) => server.applyOperation(op),
+        listChanges: async (cursor, limit) => server.listChanges(cursor, limit),
+      }, 'local');
+      await engine.syncNow();
+      expect(server.content('draft.md')).toBe('本地文稿');
+    }
+    expect(meta.size).toBe(2);
+  });
   it.each(['../outside.md', '/absolute.md', 'C:/outside.md', '.md-editor/workspace-id', 'notes/../outside.md', 'notes\\outside.md'])(
     '不可信远端路径 %s 不能进入文件系统', async (path) => {
       let writes = 0;

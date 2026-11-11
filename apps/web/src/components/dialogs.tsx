@@ -1,8 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import { Button, ConfirmDialog, Modal, useToast } from '@md/ui';
 import { basename, normalizePath, uniquePath } from '@md/workspace-core';
 import { getStorageEstimate } from '../bootstrap.js';
-import { applySettings, getAiApiKey, loadAiSettings, loadSettings, loadSyncSettings, saveAiSettings, saveSettings, saveSyncSettings, setAiApiKey, clearSyncSettings, type AiSettings, type AppSettings, type SyncSettings } from '../lib/settings.js';
+import {
+  applySettings, clearSyncSettings, getAiApiKey, loadAiSettings, loadSettings, loadSyncSettings, markSyncCompleted,
+  saveAiSettings, saveSettings, saveSyncSettings, setAiApiKey, subscribeSyncSettings, updateSyncPreferences,
+  watchSyncConnection, type AiSettings, type AppSettings, type SyncSettings,
+} from '../lib/settings.js';
 import { runSync } from '../lib/sync-adapter.js';
 import { useWorkspace } from '../state/workspace.js';
 
@@ -64,7 +68,7 @@ export function SettingsDialog(props: { onClose: () => void; onConflicts?: (conf
   const toast = useToast();
   const [estimate, setEstimate] = useState<{ usage: number; quota: number } | null>(null);
   const [settings, setSettings] = useState(() => loadSettings());
-  const [sync, setSync] = useState<SyncSettings | null>(() => loadSyncSettings());
+  const sync = useSyncExternalStore(subscribeSyncSettings, loadSyncSettings);
   const [serverUrl, setServerUrl] = useState(sync?.serverUrl ?? 'http://127.0.0.1:8787');
   const [deviceName, setDeviceName] = useState(sync?.deviceName ?? '这台设备');
   const [inviteCode, setInviteCode] = useState('');
@@ -96,11 +100,8 @@ export function SettingsDialog(props: { onClose: () => void; onConflicts?: (conf
   }, [w.ws]);
 
   /** 更新同步设置并持久化（localStorage 订阅者——自动同步定时器——随之感知） */
-  const updateSync = (patch: Partial<SyncSettings>) => {
-    if (!sync) return;
-    const next: SyncSettings = { ...sync, ...patch };
-    saveSyncSettings(next);
-    setSync(next);
+  const updateSync = (patch: Partial<Pick<SyncSettings, 'autoSync' | 'autoSyncIntervalMin'>>) => {
+    if (sync) updateSyncPreferences(sync, patch);
   };
 
   /** 更新 AI 服务配置并持久化（密钥走凭据存储，不在本 JSON） */
@@ -201,6 +202,7 @@ export function SettingsDialog(props: { onClose: () => void; onConflicts?: (conf
 
       <div className="form-inline" style={{ borderBottom: 'none' }}>
         <label style={{ fontWeight: 600 }}>跨设备同步</label>
+        <p className="form-hint">同步连接仅对当前工作区生效；旧版连接升级后需重新连接。</p>
       </div>
       {sync ? (
         <>
@@ -213,20 +215,23 @@ export function SettingsDialog(props: { onClose: () => void; onConflicts?: (conf
               variant="primary"
               disabled={syncBusy}
               onClick={async () => {
+                const connection = watchSyncConnection(sync);
                 setSyncBusy(true);
                 try {
                   // 同步前冲刷全部打开文档（最新内容先落盘再参与同步）
                   const flushed = await w.flushAllOpen();
+                  connection.throwIfAborted();
                   if (!flushed) toast.show('有文档保存失败，本次同步以磁盘内容为准', { kind: 'error' });
-                  const report = await runSync(w.ws, sync);
+                  const report = await runSync(w.ws, sync, connection, async () => {
+                    await w.reconcileOpenDocs();
+                    await w.refreshFiles();
+                  });
+                  connection.throwIfAborted();
                   if (!report) {
                     toast.show('已有同步在执行中（自动后台同步），请稍候', { kind: 'info' });
                     return;
                   }
-                  saveSyncSettings({ ...sync, lastSyncAt: Date.now() });
-                  setSync({ ...sync, lastSyncAt: Date.now() });
-                  await w.reconcileOpenDocs();
-                  await w.refreshFiles();
+                  if (!markSyncCompleted(sync)) return;
                   const parts = [`推送 ${report.pushed}`, `拉取 ${report.pulled}`];
                   if (report.renamed) parts.push(`改名 ${report.renamed}`);
                   if (report.deleted) parts.push(`删除 ${report.deleted}`);
@@ -244,8 +249,11 @@ export function SettingsDialog(props: { onClose: () => void; onConflicts?: (conf
                     },
                   );
                 } catch (err) {
-                  toast.show(`同步失败：${err instanceof Error ? err.message : String(err)}`, { kind: 'error' });
+                  if (!connection.signal.aborted) {
+                    toast.show(`同步失败：${err instanceof Error ? err.message : String(err)}`, { kind: 'error' });
+                  }
                 } finally {
+                  connection.dispose();
                   setSyncBusy(false);
                 }
               }}
@@ -255,7 +263,6 @@ export function SettingsDialog(props: { onClose: () => void; onConflicts?: (conf
             <Button
               onClick={() => {
                 clearSyncSettings();
-                setSync(null);
                 toast.show('已停用同步并清除本机令牌');
               }}
             >
@@ -326,7 +333,6 @@ export function SettingsDialog(props: { onClose: () => void; onConflicts?: (conf
                     autoSyncIntervalMin: 5,
                   };
                   saveSyncSettings(next);
-                  setSync(next);
                   toast.show('已连接同步服务并注册本设备');
                 } catch (err) {
                   toast.show(`连接失败：${err instanceof Error ? err.message : String(err)}`, { kind: 'error' });
@@ -428,8 +434,8 @@ export function HistoryDialog(props: { path: string; onClose: () => void }) {
             }
             await w.ws.restoreRevision(props.path, id);
             const doc = await w.ws.readDocument(props.path);
-            w.updateDocMeta(props.path, { expectedMtimeMs: doc.mtimeMs, newline: doc.newline, hadBom: doc.hadBom });
-            w.replaceActiveSession(doc.text, doc.mtimeMs);
+            w.replaceOpenSession(doc);
+            void w.refreshFiles();
             setConfirmRestore(null);
             props.onClose();
           }}

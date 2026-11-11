@@ -100,7 +100,7 @@ export class StaticConsentGate implements AIConsentGate {
 export interface HttpAIProviderConfig {
   /**
    * OpenAI 兼容服务地址：填根地址（如 https://api.openai.com 或本地推理服务
-   * http://127.0.0.1:11434）或完整的 chat/completions 地址均可。
+   * http://127.0.0.1:11434）、以 /v1 结尾的地址或完整的 chat/completions 地址均可。
    */
   endpoint: string;
   /** API 密钥；本地免鉴权服务可留空 */
@@ -131,16 +131,20 @@ export class HttpAIProvider implements AIProvider {
   private readonly timeoutMs: number;
 
   constructor(private readonly config: HttpAIProviderConfig) {
-    if (!config.endpoint) throw new Error('AI 服务地址不能为空');
-    if (!config.model) throw new Error('AI 模型不能为空');
-    const base = config.endpoint.replace(/\/+$/, '');
-    this.completionsUrl = base.endsWith('/chat/completions') ? base : `${base}/v1/chat/completions`;
+    if (!config.endpoint.trim()) throw new Error('AI 服务地址不能为空');
+    if (!config.model.trim()) throw new Error('AI 模型不能为空');
+    const url = new URL(config.endpoint.trim());
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('AI 服务地址必须使用 HTTP 或 HTTPS');
+    const base = url.pathname.replace(/\/+$/, '');
+    url.pathname = base.endsWith('/chat/completions') ? base : base.endsWith('/v1') ? `${base}/chat/completions` : `${base}/v1/chat/completions`;
+    this.completionsUrl = url.href;
     this.label = config.model;
     this.fetchImpl = config.fetchImpl ?? fetch.bind(globalThis);
     this.timeoutMs = config.timeoutMs ?? 120_000;
   }
 
   async rewrite(req: AIRewriteRequest, signal?: AbortSignal): Promise<AIRewriteResult> {
+    signal?.throwIfAborted();
     const controller = new AbortController();
     const onAbort = () => controller.abort(signal?.reason);
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -163,8 +167,12 @@ export class HttpAIProvider implements AIProvider {
         throw new Error(`AI 服务返回 ${res.status}：${detail.slice(0, 200) || res.statusText}`);
       }
       const data = (await res.json()) as { choices?: Array<{ message?: { content?: unknown } }> };
+      controller.signal.throwIfAborted();
       const raw = data.choices?.[0]?.message?.content;
-      const replacement = (typeof raw === 'string' ? raw : Array.isArray(raw) ? raw.map((p) => String(p)).join('') : '')
+      const replacement = (typeof raw === 'string' ? raw : Array.isArray(raw) ? raw.map((p: unknown) => {
+        if (typeof p === 'string') return p;
+        return p && typeof p === 'object' && 'text' in p && typeof p.text === 'string' ? p.text : '';
+      }).join('') : '')
         .replace(/^```[a-z]*\r?\n([\s\S]*?)\r?\n```$/i, '$1') // 模型偶尔违反指令包围栏：剥一层
         .replace(/^\n+|\n+$/g, '');
       if (!replacement) throw new Error('AI 服务返回了空结果');

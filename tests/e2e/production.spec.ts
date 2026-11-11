@@ -50,6 +50,28 @@ test.afterAll(async () => {
   await rm(workDir, { recursive: true, force: true }).catch(() => undefined);
 });
 
+test('首次加载后即使关闭 HTTP 缓存，仍可离线重开和加载图表模块', async ({ page, context }) => {
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('Network.enable');
+  await cdp.send('Network.setCacheDisabled', { cacheDisabled: true });
+  await page.goto('http://localhost:4173/');
+  await expect(page.locator('.tree-label', { hasText: '欢迎.md' })).toBeVisible();
+  await page.evaluate(async () => {
+    await navigator.serviceWorker.ready;
+    if (!navigator.serviceWorker.controller) {
+      await new Promise<void>((resolve) => navigator.serviceWorker.addEventListener('controllerchange', () => resolve(), { once: true }));
+    }
+  });
+  await context.setOffline(true);
+  await page.reload();
+  await page.locator('.tree-label', { hasText: '欢迎.md' }).click();
+  const editor = page.locator('.cm-content');
+  await editor.fill('# 离线图表\n\n```mermaid\ngraph LR\nA-->B\n```\n\n结束');
+  await page.keyboard.press('Control+Home');
+  await expect(page.locator('.mermaid-diagram svg')).toBeVisible();
+  await context.setOffline(false);
+});
+
 test('生产产物：CSP 就位，网络图片授权前零请求、授权后可加载', async ({ page }) => {
   let allowedRequests = 0;
   await page.route(/https?:\/\/review\.invalid\//, (route) => {

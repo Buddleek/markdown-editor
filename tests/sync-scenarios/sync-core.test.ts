@@ -126,6 +126,20 @@ describe('OperationQueue 客户端队列', () => {
 });
 
 describe('upsert 路径占用检查（第四轮）', () => {
+  it('拒绝旧客户端用已改名文档的版本写入原路径，保留远端原文', () => {
+    const server = new InMemorySyncServer();
+    server.applyOperation(op({ documentId: 'a.md', payload: { content: '原文' } }));
+    server.applyOperation(op({ documentId: 'a.md', baseRevision: 1, type: 'rename', payload: { toPath: 'b.md' } }));
+
+    for (const baseRevision of [0, 2]) {
+      const result = server.applyOperation(op({ documentId: 'a.md', baseRevision, payload: { content: '重建文件' } }));
+      expect(result.status).toBe('rejected');
+      expect(result.reason).toContain('请升级客户端');
+    }
+    expect(server.revision('a.md')).toBe(2);
+    expect(server.content('a.md')).toBe('原文');
+  });
+
   it('其他文档经改名占用的路径不能再被新 upsert 使用（防双文档同路径）', () => {
     const server = new InMemorySyncServer();
     server.applyOperation(op({ documentId: 'a.md', payload: { content: 'a' } }));

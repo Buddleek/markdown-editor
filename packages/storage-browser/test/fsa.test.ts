@@ -58,7 +58,7 @@ function mockRoot() {
           if (child.kind !== 'directory') throw new Error('TypeMismatchError');
           return makeDirHandle(child, seg);
         }
-        if (!options?.create) throw new Error('NotFoundError');
+        if (!options?.create) throw new DOMException('不存在', 'NotFoundError');
         const created: MockFsNode = { kind: 'directory', children: new Map() };
         node.children!.set(seg, created);
         return makeDirHandle(created, seg);
@@ -69,7 +69,7 @@ function mockRoot() {
           if (child.kind !== 'file') throw new Error('TypeMismatchError');
           return fileHandle(child, name);
         }
-        if (!options?.create) throw new Error('NotFoundError');
+        if (!options?.create) throw new DOMException('不存在', 'NotFoundError');
         const created: MockFsNode = { kind: 'file' };
         node.children!.set(name, created);
         return fileHandle(created, name);
@@ -96,6 +96,22 @@ function mockRoot() {
 }
 
 describe('FileSystemAccessStorage（可授权目录，计划书 1.3/5.4）', () => {
+  it('旧版本保存不能重建删除的文件，也不吞掉读取权限错误', async () => {
+    const { root } = mockRoot();
+    const storage = new FileSystemAccessStorage(root);
+    const first = await storage.write('a.md', new Uint8Array([1]));
+    await storage.remove('a.md');
+    await expect(storage.write('a.md', new Uint8Array([2]), { expectedMtimeMs: first.mtimeMs })).rejects.toThrow();
+    expect(await storage.list()).toEqual([]);
+    const handle = root.getFileHandle.bind(root);
+    root.getFileHandle = async (name, options) => {
+      if (!options?.create) throw new Error('权限不足');
+      return handle(name, options);
+    };
+    await expect(storage.write('a.md', new Uint8Array([2]), { expectedMtimeMs: first.mtimeMs })).rejects.toThrow('权限不足');
+    expect(await storage.list()).toEqual([]);
+  });
+
   it('写入 → 列出 → 读取往返（含子目录自动创建）', async () => {
     const { root } = mockRoot();
     const storage = new FileSystemAccessStorage(root);
@@ -154,6 +170,40 @@ describe('FileSystemAccessStorage（可授权目录，计划书 1.3/5.4）', () 
 });
 
 describe('OpfsMetadata（OPFS 私有 KV，注入根句柄测试）', () => {
+  it('元数据往返保留原型同名键，包括嵌套状态与二进制值', async () => {
+    const { root } = mockRoot();
+    const meta = new OpfsMetadata('ws-prototype-keys', Promise.resolve(root));
+    expect(await meta.get('__proto__')).toBeUndefined();
+    expect(await meta.get('constructor')).toBeUndefined();
+    const state = JSON.parse('{"__proto__":{"remoteId":"file-A"},"constructor":{"remoteId":"file-B"}}');
+    state.__proto__.bytes = new Uint8Array([1, 2, 3]);
+    await meta.set('__proto__', state);
+    await meta.set('constructor', { files: state });
+    const fresh = new OpfsMetadata('ws-prototype-keys', Promise.resolve(root));
+    const restored = await fresh.get<Record<string, { remoteId: string; bytes?: Uint8Array }>>('__proto__');
+    expect(Object.keys(restored!)).toEqual(['__proto__', 'constructor']);
+    expect(restored!.__proto__).toMatchObject({ remoteId: 'file-A', bytes: new Uint8Array([1, 2, 3]) });
+    expect(restored!.constructor).toMatchObject({ remoteId: 'file-B' });
+    expect(await fresh.get('constructor')).toEqual({ files: state });
+  });
+
+  it('工作区身份读取权限错误及空文件均不触发重建', async () => {
+    const { root, tree } = mockRoot();
+    await ensureWorkspaceId(root);
+    const node = tree.children!.get('.md-editor')!.children!.get('workspace-id')!;
+    const identity = node.bytes!.slice();
+    const metaDir = await root.getDirectoryHandle('.md-editor');
+    vi.spyOn(root, 'getDirectoryHandle').mockResolvedValue(metaDir);
+    const original = metaDir.getFileHandle.bind(metaDir);
+    const fail = vi.spyOn(metaDir, 'getFileHandle').mockRejectedValue(new DOMException('读取权限不足', 'NotAllowedError'));
+    await expect(ensureWorkspaceId(root)).rejects.toThrow('读取权限不足');
+    expect(node.bytes).toEqual(identity);
+    fail.mockImplementation(original);
+    node.bytes = new Uint8Array();
+    await expect(ensureWorkspaceId(root)).rejects.toThrow('身份文件为空');
+    expect(node.bytes).toEqual(new Uint8Array());
+  });
+
   it('无 Web Locks 环境也串行化同进程多个实例，失败后锁仍可用', async () => {
     vi.stubGlobal('navigator', {});
     try {

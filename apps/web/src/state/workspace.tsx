@@ -11,12 +11,13 @@ import {
 import { AutosaveController, EditorSession, SaveQueue, type SaveRequest } from '@md/editor-core';
 import type { Compartment } from '@codemirror/state';
 import type { EditorView } from '@codemirror/view';
-import { ExternalChangeError } from '@md/storage-contracts';
-import { WorkspaceService, basename, type FileInfo, type NewlineKind } from '@md/workspace-core';
+import { ExternalChangeError, withStorageLock } from '@md/storage-contracts';
+import { WorkspaceService, basename, type FileInfo, type NewlineKind, type OpenDocument } from '@md/workspace-core';
 import type { StorageProvider } from '@md/storage-contracts';
 import { Button, useToast } from '@md/ui';
 import { createAppWorkspace, canOpenLocalDirectory, openLocalDirectory, reconnectLocalDirectory, type StorageDescription } from '../bootstrap.js';
 import { GFM_DEMO_DOC, WELCOME_DOC } from '../lib/seed.js';
+import { setSyncWorkspace } from '../lib/settings.js';
 
 /** 每个打开文档的运行时状态：编码/换行元信息 + 保存队列。 */
 export interface OpenDoc {
@@ -27,6 +28,8 @@ export interface OpenDoc {
   hadBom: boolean;
   expectedMtimeMs: number;
   encodingOk: boolean;
+  /** 与写入基线对应的已落盘正文；编辑中的 session.text 可能不同。 */
+  savedText: string;
   /** CR03：保存期间发现外部修改且尚未显式解决——解决前拒绝一切写入 */
   externalConflict: boolean;
 }
@@ -71,9 +74,6 @@ interface WorkspaceContextValue {
   outlineOpen: boolean;
   setOutlineOpen: (v: boolean) => void;
 
-  /** 历史恢复后重置编辑器：递增使 <EditorPane key> 重挂 */
-  editorEpoch: number;
-  bumpEpoch: () => void;
   /** 编辑器状态缓存：按会话身份绑定，防止重开后复用绑定旧会话的状态（R01）。
    *  Compartment 与状态一同缓存（CR10）：缓存状态内嵌着创建它的 Compartment
    *  字段，新挂载实例若用新 Compartment，reconfigure 不会作用于恢复的状态。 */
@@ -85,8 +85,7 @@ interface WorkspaceContextValue {
   editorViewRef: { current: EditorView | null };
 
   saveActiveNow: () => void;
-  replaceActiveSession: (text: string, expectedMtimeMs?: number) => void;
-  updateDocMeta: (path: string, meta: Partial<Pick<OpenDoc, 'newline' | 'hadBom' | 'expectedMtimeMs'>>) => void;
+  replaceOpenSession: (document: OpenDocument) => void;
   /** 同步后协调全部打开会话（见实现注释）；返回内容被更新的文档数。 */
   reconcileOpenDocs: () => Promise<number>;
   /** CR03：显式解决外部修改冲突（两侧都会先存快照，详见实现注释）。 */
@@ -122,7 +121,6 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [tabs, setTabs] = useState<string[]>([]);
   const [activePath, setActivePath] = useState<string | null>(null);
   const [outlineOpen, setOutlineOpen] = useState(true);
-  const [editorEpoch, setEditorEpoch] = useState(0);
   /** 会话重建代次：非活动文档的会话被替换时通知 TabBar 等订阅者重取会话 */
   const [sessionRev, setSessionRev] = useState(0);
   const [selection, setSelection] = useState<SelectionInfo>({ line: 0, col: 0 });
@@ -153,8 +151,17 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           return;
         }
         const { ws } = boot;
+        const workspaceId = await withStorageLock('sync-workspace-id', async () => {
+          const stored = await ws.metadata.get<string>('sync-workspace-id');
+          if (stored) return stored;
+          const id = crypto.randomUUID();
+          await ws.metadata.set('sync-workspace-id', id);
+          return id;
+        });
+        if (!alive) return;
+        setSyncWorkspace(workspaceId);
         // 种子文档仅用于浏览器工作区（本地目录是用户已有内容，绝不写入）
-        if (boot.info.kind === 'native' || boot.info.variant !== 'local-directory') {
+        if (boot.info.kind === 'browser' && boot.info.variant === 'idb') {
           if ((await ws.listFiles()).length === 0) {
             await ws.createDocument('notes/欢迎.md', WELCOME_DOC);
             await ws.createDocument('notes/GFM 语法示例.md', GFM_DEMO_DOC);
@@ -190,14 +197,6 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, []);
 
-  const updateDocMeta = useCallback(
-    (path: string, patch: Partial<Pick<OpenDoc, 'newline' | 'hadBom' | 'expectedMtimeMs'>>) => {
-      const doc = openDocs.current.get(path);
-      if (doc) Object.assign(doc, patch);
-    },
-    [],
-  );
-
   /** CR03：外部修改冲突的解决入口（写入失败时与状态栏点击共用）。 */
   const promptExternalConflictRef = useRef<(path: string) => void>(() => undefined);
 
@@ -219,6 +218,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             expectedMtimeMs: meta.expectedMtimeMs,
           });
           meta.expectedMtimeMs = result.mtimeMs;
+          meta.savedText = req.text;
         } catch (err) {
           if (err instanceof ExternalChangeError && !meta.externalConflict) {
             // 锁定写入并给出显式解决入口；绝不自动刷新可写基线——
@@ -235,6 +235,25 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     },
     [app, refreshFiles],
   );
+
+  const createOpenDoc = useCallback((doc: OpenDocument): OpenDoc => {
+    const session = new EditorSession(doc.text);
+    const meta: OpenDoc = {
+      session,
+      queue: null as unknown as SaveQueue,
+      autosave: null as unknown as AutosaveController,
+      newline: doc.newline,
+      hadBom: doc.hadBom,
+      expectedMtimeMs: doc.mtimeMs,
+      encodingOk: doc.encodingOk,
+      savedText: doc.text,
+      externalConflict: false,
+    };
+    const queue = new SaveQueue(session, makeQueueWriter(meta));
+    meta.queue = queue;
+    meta.autosave = new AutosaveController((req) => queue.submit(req), 1000);
+    return meta;
+  }, [makeQueueWriter]);
 
   const activeDoc = activePath ? (openDocs.current.get(activePath) ?? null) : null;
 
@@ -264,22 +283,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           });
           return;
         }
-        const session = new EditorSession(doc.text);
-        const meta: OpenDoc = {
-          session,
-          queue: null as unknown as SaveQueue,
-          autosave: null as unknown as AutosaveController,
-          newline: doc.newline,
-          hadBom: doc.hadBom,
-          expectedMtimeMs: doc.mtimeMs,
-          encodingOk: doc.encodingOk,
-          externalConflict: false,
-        };
-        const queue = new SaveQueue(session, makeQueueWriter(meta));
-        const autosave = new AutosaveController((req) => queue.submit(req), 1000);
-        meta.queue = queue;
-        meta.autosave = autosave;
-        openDocs.current.set(path, meta);
+        openDocs.current.set(path, createOpenDoc(doc));
         setTabs((prev) => (prev.includes(path) ? prev : [...prev, path]));
         setActivePath(path);
         void app.ws.pushRecent(path);
@@ -287,7 +291,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         pendingOpens.current.delete(path);
       }
     },
-    [app, makeQueueWriter, toast],
+    [app, createOpenDoc, toast],
   );
 
   /** 冲刷一个文档的全部未保存内容（R02/R06）：
@@ -402,43 +406,25 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     doc.autosave.saveNow({ path: activePath, text: doc.session.text, version: doc.session.version });
   }, [activePath]);
 
-  /** 以给定文本重建某路径的会话（磁盘已是该内容）。用于历史恢复与同步协调。
-   *  活动文档递增 editorEpoch 重挂编辑器；非活动文档递增 sessionRev 通知订阅者。 */
-  const rebuildSession = useCallback(
-    (path: string, text: string, expectedMtimeMs?: number) => {
-      if (!app) return;
+  /** 从同一份磁盘快照重建会话；编辑器与标签按会话身份重新绑定。 */
+  const replaceOpenSession = useCallback(
+    (snapshot: OpenDocument) => {
+      const { path } = snapshot;
       const old = openDocs.current.get(path);
       if (!old) return;
       old.autosave.cancel();
       old.queue.dispose();
-      openDocs.current.delete(path);
       editorStates.current.delete(path);
-      const session = new EditorSession(text);
-      const meta: OpenDoc = {
-        session,
-        queue: null as unknown as SaveQueue,
-        autosave: null as unknown as AutosaveController,
-        newline: old.newline,
-        hadBom: old.hadBom,
-        expectedMtimeMs: expectedMtimeMs ?? Date.now(),
-        encodingOk: old.encodingOk,
-        externalConflict: false,
-      };
-      const queue = new SaveQueue(session, makeQueueWriter(meta));
-      meta.queue = queue;
-      meta.autosave = new AutosaveController((req) => queue.submit(req), 1000);
-      openDocs.current.set(path, meta);
-      if (activePath === path) setEditorEpoch((e) => e + 1);
+      openDocs.current.set(path, createOpenDoc(snapshot));
       setSessionRev((r) => r + 1);
-      void refreshFiles();
     },
-    [app, activePath, makeQueueWriter, refreshFiles],
+    [createOpenDoc],
   );
 
   /** 弹出外部修改冲突的解决选择（CR03）。两个动作都先保留另一侧版本再动手。 */
   const promptExternalConflict = useCallback(
     (path: string) => {
-      toast.show(`「${basename(path)}」在保存期间被外部程序修改`, {
+      toast.show(`「${basename(path)}」的磁盘版本已更改，未保存的编辑已保留`, {
         kind: 'error',
         durationMs: 30_000,
         actions: [
@@ -468,7 +454,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         toast.show(`读取「${basename(path)}」失败：${err instanceof Error ? err.message : String(err)}`, { kind: 'error' });
         return false;
       }
-      if (meta && meta.session.state !== 'clean' && meta.session.text && meta.session.text !== fresh.text) {
+      if (openDocs.current.get(path) !== meta) return false;
+      const version = meta?.session.version;
+      if (meta && meta.session.state !== 'clean' && meta.session.text !== fresh.text) {
         try {
           await app.ws.addRevision(path, meta.session.text, 'manual');
         } catch (err) {
@@ -479,17 +467,14 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           return false;
         }
       }
-      if (meta) {
-        updateDocMeta(path, { expectedMtimeMs: fresh.mtimeMs, newline: fresh.newline, hadBom: fresh.hadBom });
-        meta.externalConflict = false;
+      if (openDocs.current.get(path) !== meta || meta?.session.version !== version) {
+        toast.show('文档在加载期间又有修改，已保留当前编辑，请重试', { kind: 'info' });
+        return false;
       }
-      if (meta) {
-        rebuildSession(path, fresh.text, fresh.mtimeMs);
-        return true;
-      }
-      return true; // 未打开的文档无需重建
+      if (meta) replaceOpenSession(fresh);
+      return true;
     },
-    [app, toast, updateDocMeta, rebuildSession],
+    [app, toast, replaceOpenSession],
   );
 
   /**
@@ -509,13 +494,14 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           const ok = await loadDiskVersion(path);
           if (ok) {
             toast.show(
-              meta.session.state !== 'clean' && meta.session.text && meta.session.text !== fresh.text
+              meta.session.state !== 'clean' && meta.session.text !== fresh.text
                 ? `已加载外部版本的「${basename(path)}」，本地未保存稿已存入历史`
                 : `已加载外部版本的「${basename(path)}」`,
               { kind: 'success' },
             );
           }
         } else {
+          if (!fresh.encodingOk) throw new Error('磁盘版本不是 UTF-8，不能无损备份后覆盖');
           try {
             await app.ws.addRevision(path, fresh.text, 'auto');
           } catch (err) {
@@ -525,12 +511,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             );
             return;
           }
-          updateDocMeta(path, { expectedMtimeMs: fresh.mtimeMs });
+          if (openDocs.current.get(path) !== meta) return;
+          meta.expectedMtimeMs = fresh.mtimeMs;
+          meta.savedText = fresh.text;
           meta.externalConflict = false;
-          await meta.queue.retryNow();
-          // retryNow 只表示「已发起重试」，写入成败看会话状态——
-          // 误报成功会让状态栏与提示互相矛盾
-          const saved = meta.session.state === 'clean';
+          // 冲突可能在自动保存入队前就被发现，提交当前正文而非重试旧请求。
+          meta.session.retry();
+          const saved = await saveAndFlush(path);
           toast.show(
             saved
               ? `已用编辑器内容覆盖「${basename(path)}」，外部版本已存入历史快照`
@@ -542,26 +529,16 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         toast.show(`处理外部修改冲突失败：${err instanceof Error ? err.message : String(err)}`, { kind: 'error' });
       }
     },
-    [app, toast, updateDocMeta, loadDiskVersion],
+    [app, toast, loadDiskVersion, saveAndFlush],
   );
   const resolveExternalRef = useRef(resolveExternalConflict);
   resolveExternalRef.current = resolveExternalConflict;
-
-  /** 历史恢复等场景：以给定文本重建活动会话（磁盘已是该内容）。 */
-  const replaceActiveSession = useCallback(
-    (text: string, expectedMtimeMs?: number) => {
-      if (!app || !activePath) return;
-      rebuildSession(activePath, text, expectedMtimeMs);
-    },
-    [app, activePath, rebuildSession],
-  );
 
   /**
    * 同步后协调打开的会话（外部改动落盘后调用，M4）：
    * - clean 会话且磁盘内容已变 → 以磁盘内容重建会话（编辑器跟随同步结果，
    *   否则之后的保存会用旧基线写回、把拉取内容覆盖掉）；
-   * - dirty/saving 会话保留本地未保存编辑，仅刷新 mtime 基线（下次保存按
-   *   「双方修改」流程走冲突副本，本地内容不丢）；
+   * - 未保存的会话保留草稿和原写入基线；磁盘正文有变化时走显式冲突处理。
    * - 磁盘上已被同步删除的文件保留会话（可另存重建）。
    * 返回被重建（内容更新）的文档数。
    */
@@ -569,21 +546,33 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     if (!app) return 0;
     let reloaded = 0;
     for (const [path, doc] of [...openDocs.current.entries()]) {
-      let fresh: Awaited<ReturnType<typeof app.ws.readDocument>>;
+      const { savedVersion } = doc.session;
+      const { expectedMtimeMs } = doc;
+      let fresh: OpenDocument;
       try {
         fresh = await app.ws.readDocument(path);
       } catch {
         continue; // 文件已不存在：保留会话
       }
-      if (doc.session.state === 'clean' && fresh.text !== doc.session.text) {
-        rebuildSession(path, fresh.text, fresh.mtimeMs);
+      // 不将异步读到的快照应用到已关闭/重开的会话或刚完成新保存的会话。
+      if (openDocs.current.get(path) !== doc || doc.session.savedVersion !== savedVersion || doc.expectedMtimeMs !== expectedMtimeMs) continue;
+      const diskChanged = fresh.text !== doc.savedText || fresh.newline !== doc.newline ||
+        fresh.hadBom !== doc.hadBom || fresh.encodingOk !== doc.encodingOk;
+      if (doc.session.state !== 'clean') {
+        // 即使时间戳碰巧相同也能发现不同正文；绝不让草稿自动取得覆盖权限。
+        if (diskChanged && !doc.externalConflict) {
+          doc.externalConflict = true;
+          promptExternalConflict(path);
+        }
+      } else if (diskChanged) {
+        replaceOpenSession(fresh);
         reloaded += 1;
       } else {
-        updateDocMeta(path, { expectedMtimeMs: fresh.mtimeMs });
+        doc.expectedMtimeMs = fresh.mtimeMs;
       }
     }
     return reloaded;
-  }, [app, rebuildSession, updateDocMeta]);
+  }, [app, replaceOpenSession, promptExternalConflict]);
 
   const value = useMemo<WorkspaceContextValue | null>(() => {
     if (!app) return null; // 引导完成前不构造 context（下游此时也不会渲染）
@@ -596,15 +585,21 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       reconnectOffer: app.reconnectOffer,
       openLocalDirectory: async () => {
         try {
-          const result = await openLocalDirectory();
+          const result = await openLocalDirectory(flushAllOpen);
           if (result === 'cancelled') toast.show('已取消：未选择目录');
+          if (result === 'blocked') toast.show('请先保存当前工作区的更改或处理保存冲突', { kind: 'error' });
         } catch (err) {
           toast.show(`打开本地目录失败：${err instanceof Error ? err.message : String(err)}`, { kind: 'error' });
         }
       },
       reconnectLocal: async (dirName: string) => {
-        const granted = await reconnectLocalDirectory(dirName);
-        if (!granted) toast.show('未获得目录权限：仍使用浏览器工作区', { kind: 'error' });
+        try {
+          const result = await reconnectLocalDirectory(dirName, flushAllOpen);
+          if (result === 'denied') toast.show('未获得目录权限：仍使用浏览器工作区', { kind: 'error' });
+          if (result === 'blocked') toast.show('请先保存当前工作区的更改或处理保存冲突', { kind: 'error' });
+        } catch (err) {
+          toast.show(`重新连接目录失败：${err instanceof Error ? err.message : String(err)}`, { kind: 'error' });
+        }
       },
       files,
       refreshFiles,
@@ -621,15 +616,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setActive,
       outlineOpen,
       setOutlineOpen,
-      editorEpoch,
-      bumpEpoch: () => setEditorEpoch((e) => e + 1),
       editorStates: editorStates.current,
       selection,
       setSelection,
       editorViewRef,
       saveActiveNow,
-      replaceActiveSession,
-      updateDocMeta,
+      replaceOpenSession,
       reconcileOpenDocs,
       resolveExternalConflict,
       promptExternalConflict,
@@ -637,8 +629,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     };
   }, [
     app, canOpenLocal, toast, files, refreshFiles, tabs, activePath, activeDoc, openDoc, closeTab, discardTab,
-    saveAndFlush, flushAllOpen, isSessionOpen, getSession, setActive, outlineOpen, editorEpoch, sessionRev,
-    selection, saveActiveNow, replaceActiveSession, updateDocMeta, reconcileOpenDocs, resolveExternalConflict,
+    saveAndFlush, flushAllOpen, isSessionOpen, getSession, setActive, outlineOpen, sessionRev,
+    selection, saveActiveNow, replaceOpenSession, reconcileOpenDocs, resolveExternalConflict,
     promptExternalConflict, loadDiskVersion,
   ]);
 

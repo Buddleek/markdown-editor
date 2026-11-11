@@ -68,10 +68,12 @@ export function canOpenLocalDirectory(): boolean {
 }
 
 /** 打开目录选择器并切换到本地目录工作区（成功后重载生效）。 */
-export async function openLocalDirectory(): Promise<'opened' | 'cancelled' | 'denied'> {
+export async function openLocalDirectory(beforeSwitch: () => Promise<boolean> = async () => true): Promise<'opened' | 'cancelled' | 'blocked'> {
   try {
     const { pickLocalDirectory } = await import('@md/storage-browser');
     const handle = await pickLocalDirectory();
+    // 先获取用户手势所需的目录授权，再冲刷当前文稿；失败时不切换持久化目录。
+    if (!await beforeSwitch()) return 'blocked';
     await saveDirectoryHandle(handle as FileSystemDirectoryHandle);
     window.location.reload();
     return 'opened';
@@ -82,11 +84,12 @@ export async function openLocalDirectory(): Promise<'opened' | 'cancelled' | 'de
 }
 
 /** 重新授予上次目录的读写权限。 */
-export async function reconnectLocalDirectory(dirName: string): Promise<'granted' | 'denied'> {
+export async function reconnectLocalDirectory(dirName: string, beforeSwitch: () => Promise<boolean> = async () => true): Promise<'granted' | 'denied' | 'blocked'> {
   const { requestLocalDirectoryPermission } = await import('@md/storage-browser');
   const handle = await loadDirectoryHandle();
   if (!handle || handle.name !== dirName) return 'denied';
   const granted = await requestLocalDirectoryPermission(handle as DirectoryHandle);
+  if (granted && !await beforeSwitch()) return 'blocked';
   if (granted) window.location.reload();
   return granted ? 'granted' : 'denied';
 }

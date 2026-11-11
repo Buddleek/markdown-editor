@@ -277,6 +277,9 @@ importers:
 
   packages/workspace-core:
     dependencies:
+      '@lezer/markdown':
+        specifier: ^1.8.0
+        version: 1.8.0
       '@md/storage-contracts':
         specifier: workspace:*
         version: link:../storage-contracts

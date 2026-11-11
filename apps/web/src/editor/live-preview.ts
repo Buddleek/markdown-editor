@@ -3,7 +3,7 @@ import { EditorState, StateField, type Extension, type Range } from '@codemirror
 import { Decoration, DecorationSet, EditorView, WidgetType } from '@codemirror/view';
 import type { ResolvedTheme } from '@md/ui';
 import { renderMermaid } from '../lib/mermaid.js';
-import { attachPendingImagePlaceholders, neutralizeRemoteImages } from '../lib/remote-images.js';
+import { attachPendingImagePlaceholders } from '../lib/remote-images.js';
 
 /**
  * 实时渲染（Typora 风格，计划书 2.3 / NEXT-01；2026-10-15 起为唯一编辑视图）。
@@ -21,6 +21,8 @@ export interface LivePreviewConfig {
   renderFragment: (markdown: string) => Promise<string>;
   /** 当前主题：mermaid 图表按主题缓存/重渲染（R05）。 */
   theme: ResolvedTheme;
+  /** 表格里的已消毒链接使用编辑器统一的导航策略。 */
+  openLink?: (url: string) => void;
 }
 
 // ---------- 装饰常量 ----------
@@ -62,6 +64,8 @@ const CODE_LINE = Decoration.line({ class: 'cm-md-codeline' });
 
 /** 表格成品 HTML 缓存（按源文本键控；上限防爆内存）。 */
 const tableHtmlCache = new Map<string, string>();
+// CodeMirror 可将旧 DOM 交给 eq 相等的新 Widget 实例，生命周期必须按 DOM 追踪。
+const destroyedWidgets = new WeakSet<HTMLElement>();
 
 class TableWidget extends WidgetType {
   /** 源码各行长度缓存：点击换算用（source 与文档切片恒等） */
@@ -70,12 +74,14 @@ class TableWidget extends WidgetType {
   constructor(
     private readonly source: string,
     private readonly render: (md: string) => Promise<string>,
+    private readonly resolve: LivePreviewConfig['resolveAsset'],
+    private readonly openLink: LivePreviewConfig['openLink'],
   ) {
     super();
     this.lineLengths = source.split('\n').map((l) => l.length);
   }
   override eq(other: TableWidget) {
-    return other.source === this.source;
+    return other.source === this.source && other.render === this.render && other.resolve === this.resolve && other.openLink === this.openLink;
   }
   override toDOM(view: EditorView) {
     const wrap = document.createElement('div');
@@ -85,9 +91,12 @@ class TableWidget extends WidgetType {
     // 「点哪行进哪行」。只读文档不进入编辑态，交给 CM 的默认定位。
     // Shift/多重点击不接管：保留 CM 原生的选区扩展语义。
     wrap.addEventListener('mousedown', (e) => {
+      if ((e.target as Element).closest('a, button')) {
+        e.stopPropagation();
+        return;
+      }
       if (e.button !== 0 || e.shiftKey || e.detail !== 1 || view.state.readOnly) return;
       const from = view.posAtDOM(wrap, 0);
-      const rect = wrap.getBoundingClientRect();
       const lineCount = this.lineLengths.length;
       // 几何换算：以真实 <tr> 的纵向边界定位行（含表头），夹取到表内
       let lineIdx = 0; // 顶部 padding 等未命中任何行时落表头
@@ -104,11 +113,38 @@ class TableWidget extends WidgetType {
       view.dispatch({ selection: { anchor }, scrollIntoView: true });
       view.focus();
     });
-    // CR06：成品 HTML 进 DOM 前统一执行远程图片中和 + 授权占位
-    //（缓存命中与首次渲染同一路径），与预览面板策略一致
+    wrap.addEventListener('click', (e) => {
+      const anchor = (e.target as Element).closest<HTMLAnchorElement>('a[href]');
+      if (!anchor) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.openLink?.(anchor.getAttribute('href')!);
+    });
+    // template 内容不发起图片请求；先移除所有 src，再按网络授权/工作区附件解析。
     const apply = (html: string) => {
-      wrap.innerHTML = neutralizeRemoteImages(html);
+      if (destroyedWidgets.has(wrap)) return;
+      const template = document.createElement('template');
+      template.innerHTML = html;
+      const localImages: Array<{ img: HTMLImageElement; src: string }> = [];
+      for (const img of template.content.querySelectorAll('img')) {
+        const src = img.getAttribute('src') ?? '';
+        img.removeAttribute('src');
+        if (/^(https?:)?\/\//i.test(src)) img.setAttribute('data-md-src', src);
+        else if (/^(data|blob):/i.test(src)) img.src = src;
+        else if (src) localImages.push({ img, src });
+      }
+      wrap.replaceChildren(template.content);
       attachPendingImagePlaceholders(wrap);
+      for (const { img, src } of localImages) {
+        void this.resolve(src).then((url) => {
+          if (destroyedWidgets.has(wrap)) return;
+          if (url) img.src = url;
+          else img.replaceWith(document.createTextNode(`附件缺失：${img.alt || src}`));
+        }).catch(() => {
+          if (!destroyedWidgets.has(wrap)) img.replaceWith(document.createTextNode(`附件缺失：${img.alt || src}`));
+        });
+      }
+      view.requestMeasure();
     };
     const cached = tableHtmlCache.get(this.source);
     if (cached) {
@@ -119,14 +155,16 @@ class TableWidget extends WidgetType {
         if (tableHtmlCache.size > 50) tableHtmlCache.clear();
         tableHtmlCache.set(this.source, html);
         apply(html);
+      }).catch(() => {
+        if (!destroyedWidgets.has(wrap)) wrap.textContent = this.source;
       });
     }
     return wrap;
   }
   override ignoreEvent(event: Event) {
-    // mousedown 由部件自管（见 toDOM）；其余事件放行给编辑器
-    return event.type === 'mousedown';
+    return event.type === 'mousedown' && !((event as MouseEvent).shiftKey || (event as MouseEvent).detail > 1);
   }
+  override destroy(dom: HTMLElement) { destroyedWidgets.add(dom); }
 }
 
 class ImageWidget extends WidgetType {
@@ -138,7 +176,7 @@ class ImageWidget extends WidgetType {
     super();
   }
   override eq(other: ImageWidget) {
-    return other.src === this.src && other.alt === this.alt;
+    return other.src === this.src && other.alt === this.alt && other.resolve === this.resolve;
   }
   override toDOM() {
     const wrap = document.createElement('span');
@@ -169,6 +207,7 @@ class ImageWidget extends WidgetType {
       img.src = this.src;
     } else {
       void this.resolve(this.src).then((url) => {
+        if (destroyedWidgets.has(wrap)) return;
         if (url) img.src = url;
         else {
           img.remove();
@@ -177,6 +216,8 @@ class ImageWidget extends WidgetType {
           miss.textContent = `附件缺失：${this.alt || this.src}`;
           wrap.appendChild(miss);
         }
+      }).catch(() => {
+        if (!destroyedWidgets.has(wrap)) wrap.textContent = `附件缺失：${this.alt || this.src}`;
       });
     }
     return wrap;
@@ -184,6 +225,7 @@ class ImageWidget extends WidgetType {
   override ignoreEvent() {
     return false; // 点击 → 光标进入 → 显示源码可编辑
   }
+  override destroy(dom: HTMLElement) { destroyedWidgets.add(dom); }
 }
 
 class MermaidWidget extends WidgetType {
@@ -231,7 +273,7 @@ class MermaidWidget extends WidgetType {
     return holder;
   }
   override ignoreEvent(event: Event) {
-    return event.type === 'mousedown'; // mousedown 由部件自管（见 toDOM）
+    return event.type === 'mousedown' && !((event as MouseEvent).shiftKey || (event as MouseEvent).detail > 1);
   }
 }
 
@@ -331,12 +373,12 @@ function buildDecorations(state: EditorState, config: LivePreviewConfig): Decora
   };
 
   const tree = syntaxTree(state);
-  // 提取图片 alt：定位「以 ( 结尾」的 URL 开括号标记，alt 是它与前一个标记
-  // 之间的内联文本（标记的合并形状随 alt 是否为空而不同）。
+  // alt 位于 ![ 和 ] 之间，不能从 URL 开括号向前取（] 与 ( 之间通常为空）。
   const imageAltText = (node: { getChildren(name: string): Array<{ from: number; to: number }> }): string => {
     const marks = node.getChildren('LinkMark');
-    const parenIdx = marks.findIndex((m) => doc.sliceString(m.from, m.to).endsWith('('));
-    return parenIdx > 0 ? doc.sliceString(marks[parenIdx - 1]!.to, marks[parenIdx]!.from) : '';
+    const open = marks.find((m) => doc.sliceString(m.from, m.to) === '![');
+    const close = marks.find((m) => doc.sliceString(m.from, m.to).startsWith(']'));
+    return open && close ? doc.sliceString(open.to, close.from) : '';
   };
   tree.iterate({
     from: 0,
@@ -399,14 +441,22 @@ function buildDecorations(state: EditorState, config: LivePreviewConfig): Decora
       if (name === 'Image') {
         if (isActive(from, to)) return;
         const srcNode = node.node.getChild('URL');
+        if (!srcNode) return; // 未处理的引用式图片保留原文。
         const src = srcNode ? doc.sliceString(srcNode.from, srcNode.to) : '';
         const alt = imageAltText(node.node);
         const clean = src.replace(/^<|>$/g, '');
         decos.push({ from, to, value: Decoration.replace({ widget: new ImageWidget(clean, alt, config.resolveAsset) }) });
         return false; // 不下钻
       }
-      if (name === 'Link' || name === 'AutoLink') {
+      if (name === 'Autolink' || (name === 'URL' && !['Link', 'Image', 'LinkReference'].includes(node.node.parent?.name ?? ''))) {
+        if (isActive(from, to)) return false;
+        decos.push({ from, to, value: LINK_TEXT });
+        for (const m of node.node.getChildren('LinkMark')) decos.push({ from: m.from, to: m.to, value: HIDDEN });
+        return false; // 自动链接的 URL 是可见文字，不隐藏。
+      }
+      if (name === 'Link') {
         if (isActive(from, to)) return;
+        if (!node.node.getChild('URL')) return;
         decos.push({ from, to, value: LINK_TEXT });
         for (const m of node.node.getChildren('LinkMark')) decos.push({ from: m.from, to: m.to, value: HIDDEN });
         const url = node.node.getChild('URL');
@@ -508,7 +558,7 @@ function buildDecorations(state: EditorState, config: LivePreviewConfig): Decora
           to: end,
           value: Decoration.replace({
             block: true,
-            widget: new TableWidget(doc.sliceString(from, to), config.renderFragment),
+            widget: new TableWidget(doc.sliceString(from, to), config.renderFragment, config.resolveAsset, config.openLink),
           }),
         });
         return false;
@@ -574,10 +624,13 @@ export function renderedBlockClickPos(state: EditorState, pos: number): number |
  */
 export function renderedLinkUrlAt(state: EditorState, pos: number): string | null {
   let node = syntaxTree(state).resolveInner(pos, -1);
-  while (node && node.name !== 'Link' && node.name !== 'AutoLink') {
+  while (node && node.name !== 'Link' && node.name !== 'Autolink' && node.name !== 'URL') {
     if (!node.parent || node.name === 'Image' || node.name === 'Document') return null;
     node = node.parent;
   }
+  // 内联目的地归属父链接；图片中的 URL 永远不参与导航。
+  if (node.name === 'URL' && (node.parent?.name === 'Image' || node.parent?.name === 'LinkReference')) return null;
+  if (node.name === 'URL' && (node.parent?.name === 'Link' || node.parent?.name === 'Autolink')) node = node.parent;
   const doc = state.doc;
   const line = doc.lineAt(node.from).number;
   for (const r of state.selection.ranges) {
@@ -588,9 +641,14 @@ export function renderedLinkUrlAt(state: EditorState, pos: number): string | nul
       return null;
     }
   }
-  const urlNode = node.node.getChild('URL');
+  const urlNode = node.name === 'URL' ? node.node : node.node.getChild('URL');
   if (!urlNode) return null;
-  return parseLinkUrl(doc.sliceString(urlNode.from, urlNode.to));
+  const url = parseLinkUrl(doc.sliceString(urlNode.from, urlNode.to));
+  if ((node.name === 'URL' || node.name === 'Autolink') && !/^[a-z][a-z0-9+.-]*:/i.test(url)) {
+    if (url.startsWith('www.')) return `https://${url}`;
+    if (url.includes('@')) return `mailto:${url}`;
+  }
+  return url;
 }
 
 /** 创建实时渲染扩展（唯一编辑视图的渲染层）。

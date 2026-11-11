@@ -1,22 +1,19 @@
-/* Service Worker：首次成功加载后离线可重开（计划书 2.1 Web 离线）。
- * 策略：导航请求网络优先、失败回退缓存；静态资源缓存优先。
- * 更新：新 SW 安装后进入 waiting（不自动接管）；页面提示用户，确认后
- * postMessage SKIP_WAITING 才接管，controllerchange 后由页面刷新。
- * 发布流程：每次发版把 CACHE 版本号 +1（activate 时清理旧缓存与旧产物）。 */
-const CACHE = 'md-editor-v2';
-const PRECACHE = ['./', './index.html', './manifest.webmanifest', './icon.svg'];
+/* 构建时注入版本与完整静态资源清单。等待用户确认后才切换版本，
+ * 同一缓存中的 HTML 和脚本始终属于同一次构建。API/同步响应不进入缓存。 */
+const CACHE_PREFIX = `md-editor:${self.registration.scope}:`;
+const CACHE = `${CACHE_PREFIX}__BUILD_ID__`;
+const PRECACHE = /* __PRECACHE__ */ [];
+const INDEX = new URL('index.html', self.registration.scope).href;
+const ASSETS = new Set(PRECACHE.map((path) => new URL(path, self.registration.scope).href));
 
 self.addEventListener('install', (event) => {
-  // 不调用 skipWaiting：等页面确认（否则新 SW 立即接管，"刷新更新"
-  // 按钮发出消息时已无事可做，controllerchange 也早已错过）
-  event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(PRECACHE)));
+  event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll([...ASSETS])));
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches
-      .keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+    caches.keys()
+      .then((keys) => Promise.all(keys.filter((key) => key.startsWith(CACHE_PREFIX) && key !== CACHE).map((key) => caches.delete(key))))
       .then(() => self.clients.claim()),
   );
 });
@@ -29,32 +26,9 @@ self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
-  if (url.origin !== self.location.origin) return;
-
-  if (req.mode === 'navigate') {
-    event.respondWith(
-      fetch(req)
-        .then((res) => {
-          const copy = res.clone();
-          caches.open(CACHE).then((cache) => cache.put('./index.html', copy));
-          return res;
-        })
-        .catch(() => caches.match('./index.html')),
-    );
-    return;
-  }
-
-  event.respondWith(
-    caches.match(req).then(
-      (hit) =>
-        hit ??
-        fetch(req).then((res) => {
-          if (res.ok) {
-            const copy = res.clone();
-            caches.open(CACHE).then((cache) => cache.put(req, copy));
-          }
-          return res;
-        }),
-    ),
-  );
+  const isAppPage = req.mode === 'navigate'
+    && (url.origin + url.pathname === self.registration.scope || url.origin + url.pathname === INDEX);
+  const key = isAppPage ? INDEX : url.href;
+  if (!isAppPage && !ASSETS.has(key)) return;
+  event.respondWith(caches.open(CACHE).then(async (cache) => (await cache.match(key)) ?? fetch(req)));
 });

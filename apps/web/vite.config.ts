@@ -1,4 +1,6 @@
 import { resolve } from 'node:path';
+import { readFile, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 
@@ -15,6 +17,7 @@ const aliases = Object.fromEntries(
     'storage-browser',
     'storage-native',
     'sync-core',
+    'ai-adapter',
     'ui',
   ].map((name) => [`@md/${name}`, r(`../../packages/${name}/src`)]),
 );
@@ -55,9 +58,30 @@ const cspPlugin: Plugin = {
   },
 };
 
+/** 完整产物清单保障首次离线可用，构建变化自动触发 SW 更新。 */
+const offlinePlugin: Plugin = {
+  name: 'offline-build-manifest',
+  apply: 'build',
+  async writeBundle(options, bundle) {
+    const template = await readFile(r('public/sw.js'), 'utf8');
+    const files = Object.keys(bundle).filter((name) => !name.endsWith('.map')).sort();
+    const hash = createHash('sha256').update(template);
+    for (const name of files) {
+      const entry = bundle[name]!;
+      hash.update(name).update(entry.type === 'chunk' ? entry.code : entry.source);
+    }
+    const staticFiles = ['manifest.webmanifest', 'icon.svg'];
+    for (const name of staticFiles) hash.update(await readFile(r(`public/${name}`)));
+    const worker = template
+      .replace('__BUILD_ID__', hash.digest('hex').slice(0, 20))
+      .replace('/* __PRECACHE__ */ []', JSON.stringify([...files, ...staticFiles]));
+    await writeFile(resolve(options.dir ?? r('dist'), 'sw.js'), worker);
+  },
+};
+
 export default defineConfig({
   base: './',
-  plugins: [react(), cspPlugin],
+  plugins: [react(), cspPlugin, offlinePlugin],
   resolve: { alias: aliases },
   server: {
     port: 5173,

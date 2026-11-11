@@ -25,6 +25,8 @@ export function attachRemoteImagePlaceholder(img: HTMLImageElement): void {
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.textContent = '本次加载';
+  // 在编辑器部件中先阻止光标定位，否则 mousedown 会卸载按钮，click 无法到达。
+  btn.addEventListener('mousedown', (e) => e.stopPropagation());
   btn.addEventListener('click', (e) => {
     e.stopPropagation();
     e.preventDefault();

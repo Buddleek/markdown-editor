@@ -14,6 +14,7 @@
       "@md/storage-browser": ["../../packages/storage-browser/src"],
       "@md/storage-native": ["../../packages/storage-native/src"],
       "@md/sync-core": ["../../packages/sync-core/src"],
+      "@md/ai-adapter": ["../../packages/ai-adapter/src"],
       "@md/ui": ["../../packages/ui/src"]
     }
   },

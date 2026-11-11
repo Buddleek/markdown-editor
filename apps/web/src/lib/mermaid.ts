@@ -13,34 +13,46 @@ type MermaidApi = typeof import('mermaid').default;
 let mermaidPromise: Promise<MermaidApi> | null = null;
 let loadedTheme: ResolvedTheme | null = null;
 
-function loadMermaid(theme: ResolvedTheme): Promise<MermaidApi> {
-  if (!mermaidPromise || loadedTheme !== theme) {
-    loadedTheme = theme;
-    mermaidPromise = import('mermaid').then(({ default: mermaid }) => {
-      mermaid.initialize({
-        startOnLoad: false,
-        securityLevel: 'strict',
-        theme: theme === 'dark' ? 'dark' : 'default',
-      });
-      return mermaid;
+async function loadMermaid(theme: ResolvedTheme): Promise<MermaidApi> {
+  if (!mermaidPromise) {
+    mermaidPromise = import('mermaid').then(({ default: mermaid }) => mermaid).catch((error) => {
+      mermaidPromise = null;
+      throw error;
     });
   }
-  return mermaidPromise;
+  const mermaid = await mermaidPromise;
+  if (loadedTheme !== theme) {
+    mermaid.initialize({
+      startOnLoad: false,
+      securityLevel: 'strict',
+      theme: theme === 'dark' ? 'dark' : 'default',
+    });
+    loadedTheme = theme;
+  }
+  return mermaid;
 }
 
 const svgCache = new Map<string, string>();
 const CACHE_LIMIT = 30;
 
 let renderSeq = 0;
+let renderTail: Promise<unknown> = Promise.resolve();
 
 /** 渲染 mermaid 图源为 SVG；失败抛错（调用方降级为可读源码展示）。 */
-export async function renderMermaid(source: string, theme: ResolvedTheme): Promise<string> {
+export function renderMermaid(source: string, theme: ResolvedTheme): Promise<string> {
   const key = `${theme}\u0000${source}`;
   const cached = svgCache.get(key);
-  if (cached) return cached;
-  const mermaid = await loadMermaid(theme);
-  const { svg } = await mermaid.render(`md-editor-mmd-${++renderSeq}`, source);
-  if (svgCache.size > CACHE_LIMIT) svgCache.clear();
-  svgCache.set(key, svg);
-  return svg;
+  if (cached) return Promise.resolve(cached);
+  // Mermaid 的配置是全局可变状态；初始化主题与整次异步渲染必须串行。
+  const result = renderTail.then(async () => {
+    const queuedCache = svgCache.get(key);
+    if (queuedCache) return queuedCache;
+    const mermaid = await loadMermaid(theme);
+    const { svg } = await mermaid.render(`md-editor-mmd-${++renderSeq}`, source);
+    if (svgCache.size >= CACHE_LIMIT) svgCache.clear();
+    svgCache.set(key, svg);
+    return svg;
+  });
+  renderTail = result.catch(() => undefined);
+  return result;
 }

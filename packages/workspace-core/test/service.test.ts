@@ -76,6 +76,185 @@ async function makeWs() {
   return { ws, storage, metadata };
 }
 
+describe('恢复和同步条件操作保护', () => {
+  it.each(['write', 'remove', 'move'] as const)('异步读取期间取消后禁止 %s 提交', async (operation) => {
+    const { ws, storage } = await makeWs();
+    const original = new TextEncoder().encode('本地正文');
+    await ws.createDocument('a.md', '本地正文');
+    const controller = new AbortController();
+    const read = storage.read.bind(storage);
+    storage.read = async (path) => {
+      const bytes = await read(path);
+      controller.abort();
+      return bytes;
+    };
+    const guard = () => controller.signal.throwIfAborted();
+    const action = operation === 'write' ? ws.writeFileIfUnchanged('a.md', new Uint8Array([1]), original, guard)
+      : operation === 'remove' ? ws.removeFileIfUnchanged('a.md', original, guard)
+      : ws.moveFileIfUnchanged('a.md', 'b.md', original, guard);
+    await expect(action).rejects.toThrow();
+    expect(await read('a.md')).toEqual(original);
+    expect(storage.files.has('b.md')).toBe(false);
+  });
+  it('备份等待期间正文改变，即使时间戳相同也拒绝历史覆盖', async () => {
+    const { ws, storage, metadata } = await makeWs();
+    await ws.createDocument('a.md', '当前原稿');
+    const revision = await ws.addRevision('a.md', '历史正文', 'manual');
+    const set = metadata.set.bind(metadata);
+    metadata.set = async (key, value) => {
+      await set(key, value);
+      if (key === 'rev:a.md') {
+        const previous = storage.files.get('a.md')!;
+        storage.files.set('a.md', { ...previous, bytes: strToU8('备份期间的新稿') });
+      }
+    };
+    await expect(ws.restoreRevision('a.md', revision.id)).rejects.toBeInstanceOf(ExternalChangeError);
+    expect((await ws.readDocument('a.md')).text).toBe('备份期间的新稿');
+    expect((await ws.listRevisions('a.md'))[0]?.text).toBe('当前原稿');
+  });
+
+  it('无法无损备份的非 UTF-8 文件拒绝恢复且原字节保留', async () => {
+    const { ws, storage } = await makeWs();
+    const revision = await ws.addRevision('a.md', '历史正文', 'manual');
+    const bytes = new Uint8Array([0xff, 0xfe, 0x80]);
+    await storage.write('a.md', bytes);
+    await expect(ws.restoreRevision('a.md', revision.id)).rejects.toThrow('UTF-8');
+    expect(await storage.read('a.md')).toEqual(bytes);
+    expect(await ws.listRevisions('a.md')).toHaveLength(1);
+  });
+
+  it('条件移动和删除拒绝新版本及目标占用，成功操作保留完整字节', async () => {
+    const { ws, storage } = await makeWs();
+    await ws.createDocument('a.md', '新稿');
+    expect(await ws.removeFileIfUnchanged('a.md', strToU8('旧稿'))).toBe(false);
+    expect(await ws.moveFileIfUnchanged('a.md', 'b.md', strToU8('旧稿'))).toBe(false);
+    await ws.createDocument('b.md', '目标占用');
+    expect(await ws.moveFileIfUnchanged('a.md', 'b.md', strToU8('新稿'))).toBe(false);
+    expect(await ws.moveFileIfUnchanged('a.md', 'c.md', strToU8('新稿'))).toBe(true);
+    expect(await storage.read('c.md')).toEqual(strToU8('新稿'));
+    expect(await ws.removeFileIfUnchanged('c.md', strToU8('新稿'))).toBe(true);
+    expect(storage.files.has('c.md')).toBe(false);
+    expect((await ws.readDocument('b.md')).text).toBe('目标占用');
+  });
+
+  it('条件删除等待已经开始的编辑器保存，并保留保存后的新稿', async () => {
+    const { ws, storage } = await makeWs();
+    await ws.createDocument('a.md', '原稿');
+    let release!: () => void;
+    let started!: () => void;
+    const waiting = new Promise<void>((resolve) => { release = resolve; });
+    const entered = new Promise<void>((resolve) => { started = resolve; });
+    const write = storage.write.bind(storage);
+    storage.write = async (path, bytes, options) => {
+      started();
+      await waiting;
+      return write(path, bytes, options);
+    };
+    const save = ws.writeDocument('a.md', '正在保存的新稿', { newline: 'lf', bom: false });
+    await entered;
+    const remove = ws.removeFileIfUnchanged('a.md', strToU8('原稿'));
+    release();
+    await save;
+    expect(await remove).toBe(false);
+    expect((await ws.readDocument('a.md')).text).toBe('正在保存的新稿');
+  });
+
+  it('回收站备份期间的新写入不会被删除', async () => {
+    const { ws, storage, metadata } = await makeWs();
+    await ws.createDocument('a.md', '原稿');
+    const set = metadata.set.bind(metadata);
+    metadata.set = async (key, value) => {
+      await set(key, value);
+      if (key === 'trash') await storage.write('a.md', strToU8('新稿'));
+    };
+    await expect(ws.deleteToTrash('a.md')).rejects.toBeInstanceOf(ExternalChangeError);
+    expect((await ws.readDocument('a.md')).text).toBe('新稿');
+  });
+});
+
+describe('导入路径与 Markdown 引用回归', () => {
+  it.each(['.git/config', 'nested/node_modules/pkg/a.md', '.md-editor-cache/state', '.md-editor-write-orphan.tmp'])
+  ('忽略路径 %s 拒绝整批导入，清单外现有内容保持不变', async (path) => {
+    const { ws, storage } = await makeWs();
+    await storage.write(path, strToU8('不可覆盖的现有内容'));
+    const list = storage.list.bind(storage);
+    storage.list = async () => (await list()).filter((entry) => entry.path !== path);
+    await expect(importWorkspacePackage(ws, zipSync({
+      'first.md': strToU8('不得部分写入'), [path]: strToU8('覆盖内容'),
+    }))).rejects.toThrow('不能导入存储忽略');
+    expect(await storage.read(path)).toEqual(strToU8('不可覆盖的现有内容'));
+    expect(storage.files.has('first.md')).toBe(false);
+    await expect(ws.importFiles([{ name: 'new.md', bytes: strToU8('内容') }], 'nested/.GIT'))
+      .rejects.toThrow('不能导入存储忽略');
+  });
+
+  it('ZIP 中完全同名的多条记录在解压覆盖之前拒绝', async () => {
+    const { ws, storage } = await makeWs();
+    const zip = zipSync({ 'a.md': strToU8('A'), 'b.md': strToU8('B') });
+    // 将第二条记录的本地文件名和中央目录名称都改成 a.md，内容和 CRC 保持合法。
+    const oldName = strToU8('b.md');
+    for (let i = 0; i <= zip.length - oldName.length; i++) {
+      if (oldName.every((byte, j) => zip[i + j] === byte)) zip[i] = 'a'.charCodeAt(0);
+    }
+    await expect(importWorkspacePackage(ws, zip)).rejects.toThrow('重复');
+    expect(storage.files.has('a.md')).toBe(false);
+  });
+
+  it('隐藏文件及隐式目录参与查重，拖拽和 ZIP 导入均不覆盖', async () => {
+    const { ws, storage } = await makeWs();
+    await storage.write('.config', strToU8('保留配置'));
+    await storage.write('folder/a.md', strToU8('保留目录'));
+    expect(await ws.importFiles([{ name: '.config', bytes: strToU8('拖拽配置') }])).toEqual(['.config (1)']);
+    expect(await ws.importEntries([
+      { path: '.config', bytes: strToU8('包内配置') },
+      { path: 'folder', bytes: strToU8('包内文件') },
+    ])).toEqual(['.config (2)', 'folder (1)']);
+    expect(await storage.read('.config')).toEqual(strToU8('保留配置'));
+    expect(await storage.read('folder/a.md')).toEqual(strToU8('保留目录'));
+  });
+
+  it('等价路径重复和文件/子路径冲突在任何写入前整体拒绝', async () => {
+    const { ws, storage } = await makeWs();
+    const before = [...storage.files.keys()];
+    await expect(importWorkspacePackage(ws, zipSync({
+      'first.md': strToU8('不得写入'), 'a.md': strToU8('A'), './a.md': strToU8('B'),
+    }))).rejects.toThrow('重复');
+    await expect(ws.importEntries([
+      { path: 'first.md', bytes: strToU8('不得写入') },
+      { path: 'folder/file.md', bytes: strToU8('A') },
+      { path: 'folder', bytes: strToU8('B') },
+    ])).rejects.toThrow('父路径');
+    expect([...storage.files.keys()]).toEqual(before);
+  });
+
+  it('分配目标后出现的并发文件不会被覆盖', async () => {
+    const { ws, storage } = await makeWs();
+    const conditional = ws.writeFileIfUnchanged.bind(ws);
+    ws.writeFileIfUnchanged = async (path, bytes, expected) => {
+      await storage.write(path, strToU8('并发创建'));
+      return conditional(path, bytes, expected);
+    };
+    await expect(ws.importEntries([{ path: 'a.md', bytes: strToU8('包内文件') }])).rejects.toBeInstanceOf(ExternalChangeError);
+    expect(await storage.read('a.md')).toEqual(strToU8('并发创建'));
+  });
+
+  it('括号、标题、引用式链接正确改写，代码示例保持原文', async () => {
+    const { ws } = await makeWs();
+    await ws.createDocument('target (1).md', '原有文件');
+    const source = '[正文](target%20(1).md "标题")\n![图片](<target (1).md>)\n\n[引用][id]\n\n[id]: target%20(1).md#h "标题"\n\n`[代码](target%20(1).md)`\n\n```md\n[示例](target%20(1).md)\n```';
+    await ws.importEntries([
+      { path: 'target (1).md', bytes: strToU8('导入文件') },
+      { path: 'source.md', bytes: strToU8(source) },
+    ]);
+    const rewritten = (await ws.readDocument('source.md')).text;
+    expect(rewritten).toContain('[正文](target%20(1)%20(1).md "标题")');
+    expect(rewritten).toContain('![图片](<target%20(1)%20(1).md>)');
+    expect(rewritten).toContain('[id]: target%20(1)%20(1).md#h "标题"');
+    expect(rewritten).toContain('`[代码](target%20(1).md)`');
+    expect(rewritten).toContain('```md\n[示例](target%20(1).md)\n```');
+  });
+});
+
 describe('持续外部写入保护', () => {
   it('读取一直无法获得稳定版本时必须报冲突，不能拼接旧正文和新基线', async () => {
     const { ws, storage } = await makeWs();

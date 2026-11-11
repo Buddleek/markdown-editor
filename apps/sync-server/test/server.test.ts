@@ -201,10 +201,12 @@ describe.skipIf(FASTIFY_MISSING)('SyncHttpClient 真实传输（listen + fetch�
     const page = await client.listChanges('0');
     expect(page.changes[0].content).toBe('客户端写入');
 
-    const bytes = new TextEncoder().encode('传输层附件');
+    // 超过 HTTP 单次 body 上限：客户端必须分片，完整字节仍通过 complete 哈希校验。
+    const bytes = new Uint8Array(1024 * 1024 + 137).fill(0xa5);
     const hash = createHash('sha256').update(bytes).digest('hex');
     const uploaded = await client.uploadAttachment(hash, bytes);
     expect(uploaded.attachmentId).toBe(hash);
+    expect(await client.downloadAttachment(hash)).toEqual(bytes);
 
     // R11：同一附件重复上传——去重命中后直接返回，不再请求空上传会话
     const uploadedAgain = await client.uploadAttachment(hash, bytes);

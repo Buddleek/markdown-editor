@@ -1,4 +1,5 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type { DeviceRecord, AttachmentRecord } from './store.js';
 import type { SyncServerSnapshot } from '@md/sync-core';
@@ -53,8 +54,10 @@ export class FileStateBackend implements SyncStateBackend {
     let raw: string;
     try {
       raw = await readFile(this.stateFile, 'utf8');
-    } catch {
-      return null; // 首次启动没有状态文件
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      // 权限或磁盘故障不能被当成首次启动，否则后续保存可能覆盖已有状态。
+      throw err;
     }
     try {
       return JSON.parse(raw) as PersistedStateJson;
@@ -92,7 +95,15 @@ export class FileAttachmentStore implements AttachmentBlobStore {
 
   async put(hash: string, bytes: Uint8Array): Promise<void> {
     await this.ensure();
-    await writeFile(join(this.dir, hash), bytes);
+    const target = join(this.dir, hash);
+    const tmp = `${target}.tmp-${randomUUID()}`;
+    try {
+      await writeFile(tmp, bytes, { flag: 'wx' });
+      await rename(tmp, target);
+    } catch (err) {
+      await unlink(tmp).catch(() => undefined);
+      throw err;
+    }
   }
 
   async get(hash: string): Promise<Uint8Array> {
@@ -100,6 +111,10 @@ export class FileAttachmentStore implements AttachmentBlobStore {
   }
 
   async delete(hash: string): Promise<void> {
-    await (await import('node:fs/promises')).unlink(join(this.dir, hash)).catch(() => undefined);
+    try {
+      await unlink(join(this.dir, hash));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
   }
 }

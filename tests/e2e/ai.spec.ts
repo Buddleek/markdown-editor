@@ -62,7 +62,7 @@ test('AI 改写：最小上下文发送、diff 接受写入并正常保存', asy
 
   // 撤销一步即整体回退（单事务）
   await editor.click();
-  await page.keyboard.press('Control+Z');
+  await page.keyboard.press('ControlOrMeta+Z');
   await expect(editor).not.toContainText('改写后的句子内容');
   await expect(page.locator('.cm-content')).toContainText('欢迎使用');
 });
